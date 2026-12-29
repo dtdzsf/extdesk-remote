@@ -1,0 +1,1124 @@
+package com.extdesk.remote.ui
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.KeyEvent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.extdesk.remote.BuildConfig
+import com.extdesk.remote.diag.DiagLogger
+import com.extdesk.remote.display.ExternalContentMode
+import com.extdesk.remote.display.OemCompatibilityProfile
+import com.extdesk.remote.display.SecondaryDisplayService
+import com.extdesk.remote.input.InputMode
+import com.extdesk.remote.input.RemoteInputEvent
+import com.extdesk.remote.power.InternalDisplayPowerController
+import com.extdesk.remote.stream.ExternalWindowStrategy
+import com.extdesk.remote.stream.FpsPreset
+import com.extdesk.remote.stream.ResolutionPreset
+import com.extdesk.remote.stream.SavedHost
+import com.extdesk.remote.stream.StreamStatus
+import com.extdesk.remote.stream.SunshineHostManager
+import com.extdesk.remote.stream.VideoCodecPref
+import com.limelight.nvstream.http.NvApp
+import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+
+    private var lastVolDownMs = 0L
+    private lateinit var hostManager: SunshineHostManager
+
+    private val shizukuPermissionListener =
+        Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+            DiagLogger.i("Main", "Shizuku permission result: $grantResult")
+            InternalDisplayPowerController.refreshShizukuStatus()
+        }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        DiagLogger.i("Main", "Notification permission granted=$granted")
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        hostManager = SunshineHostManager(applicationContext)
+        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        InternalDisplayPowerController.refreshShizukuStatus()
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (Settings.canDrawOverlays(this)) {
+            SecondaryDisplayService.ensureStarted(this)
+        }
+        hostManager.startLanDiscovery()
+
+        setContent {
+            val colors = darkColorScheme(
+                primary = Color(0xFF38BDF8),
+                secondary = Color(0xFF4ADE80),
+                background = Color(0xFF090E1A),
+                surface = Color(0xFF111827),
+                onBackground = Color(0xFFF8FAFC),
+                onSurface = Color(0xFFE2E8F0)
+            )
+            MaterialTheme(colorScheme = colors) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    ExtDeskAppRoot(
+                        hostManager = hostManager,
+                        onRequestOverlayPermission = { openOverlayPermissionSettings() }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        InternalDisplayPowerController.refreshShizukuStatus()
+        if (Settings.canDrawOverlays(this)) {
+            SecondaryDisplayService.ensureStarted(this)
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN &&
+            InternalDisplayPowerController.state.value.internalPanelPhysicallyOff
+        ) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastVolDownMs < 450L) {
+                DiagLogger.i("Main", "Double Volume-Down emergency wake triggered")
+                InternalDisplayPowerController.restoreInternalPanel()
+                return true
+            }
+            lastVolDownMs = now
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onDestroy() {
+        hostManager.stopLanDiscovery()
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        super.onDestroy()
+    }
+
+    private fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        startActivity(intent)
+    }
+}
+
+@Composable
+private fun ExtDeskAppRoot(
+    hostManager: SunshineHostManager,
+    onRequestOverlayPermission: () -> Unit
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val tabs = listOf("主机串流", "大屏控制", "键鼠独占", "诊断适配")
+
+    Scaffold(
+        containerColor = Color(0xFF090E1A),
+        bottomBar = {
+            NavigationBar(containerColor = Color(0xFF0F172A)) {
+                tabs.forEachIndexed { idx, label ->
+                    NavigationBarItem(
+                        selected = selectedTab == idx,
+                        onClick = { selectedTab = idx },
+                        icon = {
+                            Text(
+                                text = when (idx) {
+                                    0 -> "PC"
+                                    1 -> "HDMI"
+                                    2 -> "HID"
+                                    else -> "LOG"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (selectedTab == idx) Color(0xFF38BDF8) else Color(0xFF94A3B8)
+                            )
+                        },
+                        label = { Text(label, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (selectedTab) {
+                0 -> HostsTab(
+                    hostManager = hostManager,
+                    onRequestOverlayPermission = onRequestOverlayPermission,
+                    onStreamLaunched = { selectedTab = 1 }
+                )
+                1 -> ControlTab(hostManager = hostManager)
+                2 -> InputTab(hostManager = hostManager)
+                3 -> DiagnosticsTab(
+                    hostManager = hostManager,
+                    onRequestOverlayPermission = onRequestOverlayPermission
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HostsTab(
+    hostManager: SunshineHostManager,
+    onRequestOverlayPermission: () -> Unit,
+    onStreamLaunched: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val hosts by hostManager.hosts.collectAsState()
+    val discovered by hostManager.discoveredHosts.collectAsState()
+    val prefs by hostManager.preferences.collectAsState()
+    val serviceState by SecondaryDisplayService.serviceState.collectAsState()
+    val hasOverlayPerm = Settings.canDrawOverlays(context)
+
+    var newHostAddr by remember { mutableStateOf("") }
+    var newHostPort by remember { mutableStateOf("47989") }
+    var pairingPinDialog by remember { mutableStateOf<Pair<SavedHost, String>?>(null) }
+    var appPickerHost by remember { mutableStateOf<SavedHost?>(null) }
+    var appList by remember { mutableStateOf<List<NvApp>>(emptyList()) }
+    var busyMessage by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text(
+            text = "ExtDesk Remote v${BuildConfig.VERSION_NAME}",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Android 外接显示器独立 Sunshine / Apollo 远程桌面（免 DeX、双焦点、可息屏）",
+            fontSize = 12.sp,
+            color = Color(0xFF94A3B8)
+        )
+
+        // External Display Quick Banner
+        SectionCard(title = "外接显示器状态") {
+            val ext = serviceState.externalDisplay
+            if (ext != null) {
+                Text(
+                    text = "已接入 Display #${ext.displayId} (${ext.name}) · ${ext.width}×${ext.height} @ ${"%.0f".format(ext.refreshRate)}Hz",
+                    color = Color(0xFF4ADE80),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp
+                )
+            } else {
+                Text(
+                    text = "尚未检测到外接 HDMI/DP 显示器（你仍可先添加并配对家里电脑的 Sunshine / Apollo）。",
+                    color = Color(0xFFFBBF24),
+                    fontSize = 12.sp
+                )
+            }
+            if (!hasOverlayPerm) {
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = onRequestOverlayPermission) {
+                    Text("先授予悬浮窗权限（后台外接屏必需）")
+                }
+            }
+        }
+
+        // Add Host Card
+        SectionCard(title = "添加 Sunshine / Apollo 主机") {
+            Text(
+                text = "支持局域网 IP、Tailscale / EasyTier 组网 IP 或 IPv6 地址（默认端口 47989）",
+                fontSize = 12.sp,
+                color = Color(0xFF94A3B8)
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = newHostAddr,
+                    onValueChange = { newHostAddr = it },
+                    label = { Text("IP 或域名") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = newHostPort,
+                    onValueChange = { newHostPort = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("端口") },
+                    singleLine = true,
+                    modifier = Modifier.width(88.dp)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    val addr = newHostAddr.trim()
+                    if (addr.isBlank()) return@Button
+                    val port = newHostPort.toIntOrNull() ?: 47989
+                    val added = hostManager.addOrUpdateHost(addr, httpPort = port)
+                    newHostAddr = ""
+                    scope.launch {
+                        busyMessage = "正在探测 ${added.address}..."
+                        val res = hostManager.probeHost(added)
+                        busyMessage = null
+                        if (res.isFailure) {
+                            Toast.makeText(context, "已保存，但暂未连上: ${res.exceptionOrNull()?.message}", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "主机在线: ${res.getOrNull()?.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                enabled = newHostAddr.isNotBlank()
+            ) {
+                Text("添加并探测主机")
+            }
+
+            if (discovered.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text("局域网自动发现的主机 (mDNS):", fontSize = 12.sp, color = Color(0xFF38BDF8))
+                Spacer(Modifier.height(4.dp))
+                discovered.forEach { d ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .background(Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(d.name, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("${d.address}:${d.port}", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                        }
+                        OutlinedButton(onClick = {
+                            val h = hostManager.addOrUpdateHost(d.address, d.name, d.port)
+                            scope.launch { hostManager.probeHost(h) }
+                        }) {
+                            Text("添加")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Saved Hosts Card
+        SectionCard(title = "已保存的主机 (${hosts.size})") {
+            if (busyMessage != null) {
+                Text(busyMessage!!, fontSize = 12.sp, color = Color(0xFF38BDF8))
+                Spacer(Modifier.height(6.dp))
+            }
+            if (hosts.isEmpty()) {
+                Text("暂无已保存主机，请在上方输入家里电脑 IP 添加。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            } else {
+                hosts.forEach { host ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 5.dp)
+                            .background(Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                            .padding(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(host.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text(
+                                    "${host.address}:${host.httpPort} ${if (host.gpuType.isNotBlank()) "| ${host.gpuType}" else ""}",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                            StatusBadge(
+                                label = if (host.paired) "已配对" else "未配对",
+                                ok = host.paired
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    busyMessage = "正在探测 ${host.name}..."
+                                    val r = hostManager.probeHost(host)
+                                    busyMessage = null
+                                    Toast.makeText(
+                                        context,
+                                        if (r.isSuccess) "在线 (${r.getOrNull()?.name})" else "连接失败: ${r.exceptionOrNull()?.message}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }) { Text("探测") }
+
+                            if (!host.paired) {
+                                Button(onClick = {
+                                    scope.launch {
+                                        val r = hostManager.pairHost(host) { pin ->
+                                            pairingPinDialog = host to pin
+                                        }
+                                        pairingPinDialog = null
+                                        if (r.isSuccess) {
+                                            Toast.makeText(context, "配对成功！", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, r.exceptionOrNull()?.message ?: "配对失败", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }) { Text("PIN 配对") }
+                            } else {
+                                Button(onClick = {
+                                    scope.launch {
+                                        busyMessage = "正在获取 ${host.name} 应用列表..."
+                                        val res = hostManager.fetchAppList(host)
+                                        busyMessage = null
+                                        if (res.isSuccess) {
+                                            appList = res.getOrDefault(emptyList())
+                                            appPickerHost = host
+                                        } else {
+                                            Toast.makeText(context, "获取应用列表失败: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }) { Text("选择应用投外接屏") }
+                            }
+
+                            TextButton(onClick = { hostManager.removeHost(host.id) }) {
+                                Text("删除", color = Color(0xFFF87171))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stream Quality Preferences Card
+        SectionCard(title = "串流画质与兼容设置") {
+            Text("分辨率 (推荐自动匹配外接屏，搭配 Apollo 自动建虚拟屏)", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ResolutionPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = prefs.resolution == preset,
+                        onClick = { hostManager.updatePreferences(prefs.copy(resolution = preset)) },
+                        label = { Text(preset.label, fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Text("帧率", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FpsPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = prefs.fps == preset,
+                        onClick = { hostManager.updatePreferences(prefs.copy(fps = preset)) },
+                        label = { Text(preset.label, fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Text("视频码率: ${prefs.bitrateMbps} Mbps", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+            Slider(
+                value = prefs.bitrateMbps.toFloat(),
+                onValueChange = { hostManager.updatePreferences(prefs.copy(bitrateMbps = it.roundToInt())) },
+                valueRange = 5f..100f
+            )
+
+            Text("编码器偏好", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VideoCodecPref.entries.forEach { c ->
+                    FilterChip(
+                        selected = prefs.codec == c,
+                        onClick = { hostManager.updatePreferences(prefs.copy(codec = c)) },
+                        label = { Text(c.label, fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("在手机/蓝牙耳机播放远程电脑声音", fontSize = 13.sp)
+                    Text("关闭则声音保留在家里电脑本地", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                }
+                Switch(
+                    checked = prefs.playAudioOnPhone,
+                    onCheckedChange = { hostManager.updatePreferences(prefs.copy(playAudioOnPhone = it)) }
+                )
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Text("多品牌外接屏窗口模式", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ExternalWindowStrategy.entries.forEach { s ->
+                    FilterChip(
+                        selected = prefs.windowStrategy == s,
+                        onClick = { hostManager.updatePreferences(prefs.copy(windowStrategy = s)) },
+                        label = { Text(s.label, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+    }
+
+    // 4-Digit PIN Pairing Modal
+    pairingPinDialog?.let { (host, pin) ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Sunshine / Apollo PIN 配对") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("请在家里电脑打开 Sunshine / Apollo 网页端 (PIN 页面)，输入以下 4 位配对码：")
+                    Text(
+                        text = pin,
+                        fontSize = 36.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF38BDF8)
+                    )
+                    Text("目标主机: ${host.name} (${host.address})", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pairingPinDialog = null }) { Text("后台等待") }
+            }
+        )
+    }
+
+    // App Picker Modal
+    appPickerHost?.let { host ->
+        AlertDialog(
+            onDismissRequest = { appPickerHost = null },
+            title = { Text("选择要投到外接屏的应用 (${host.name})") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (appList.isEmpty()) {
+                        Text("主机未返回任何应用。")
+                    } else {
+                        appList.forEach { app ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        appPickerHost = null
+                                        SecondaryDisplayService.startRemoteStream(
+                                            context = context,
+                                            host = host,
+                                            app = app,
+                                            prefs = prefs,
+                                            uniqueId = hostManager.uniqueId,
+                                            cryptoProvider = hostManager.cryptoProvider
+                                        )
+                                        onStreamLaunched()
+                                    }
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(app.appName, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                Text("投外接屏 →", fontSize = 12.sp, color = Color(0xFF38BDF8))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { appPickerHost = null }) { Text("关闭") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ControlTab(hostManager: SunshineHostManager) {
+    val context = LocalContext.current
+    val serviceState by SecondaryDisplayService.serviceState.collectAsState()
+    val streamState by SecondaryDisplayService.streamState.collectAsState()
+    val powerState by InternalDisplayPowerController.state.collectAsState()
+    val inputState by SecondaryDisplayService.inputState.collectAsState()
+    var textToSend by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("大屏控制台", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+
+        // Live Stream Status Card
+        SectionCard(title = "外接屏输出与串流状态") {
+            val ext = serviceState.externalDisplay
+            Text(
+                text = if (ext != null) "显示器: #${ext.displayId} ${ext.width}×${ext.height}@${"%.0f".format(ext.refreshRate)}Hz" else "显示器: 未连接",
+                fontSize = 13.sp,
+                color = if (ext != null) Color(0xFF4ADE80) else Color(0xFFFBBF24)
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "当前模式: ${
+                    when (serviceState.contentMode) {
+                        ExternalContentMode.REMOTE_STREAM -> "Sunshine / Apollo 远程桌面"
+                        ExternalContentMode.DIAGNOSTIC_CANVAS -> "离线硬件自检画布 (${serviceState.diagnosticFps} FPS)"
+                        ExternalContentMode.NONE -> "空闲"
+                    }
+                }",
+                fontSize = 13.sp
+            )
+            if (streamState.status != StreamStatus.IDLE) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "${streamState.stageMessage} | 解码: ${streamState.decodedFps} FPS | ${streamState.activeCodec}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (streamState.status == StreamStatus.ERROR) Color(0xFFF87171) else Color(0xFF38BDF8)
+                )
+            }
+            Text(
+                text = "键鼠独占: ${inputState.statusText}",
+                fontSize = 12.sp,
+                color = if (inputState.active) Color(0xFF4ADE80) else Color(0xFF94A3B8)
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (serviceState.overlayAttached || streamState.status != StreamStatus.IDLE) {
+                    Button(
+                        onClick = { SecondaryDisplayService.stopRemoteStream() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    ) { Text("断开外接屏输出") }
+                }
+                OutlinedButton(onClick = { SecondaryDisplayService.ensureStarted(context) }) {
+                    Text("重新扫描显示器")
+                }
+            }
+        }
+
+        // Dual-mode Screen Off Card
+        SectionCard(title = "双模式手机息屏 (不断 HDMI)") {
+            if (powerState.lastResult.isNotBlank()) {
+                Text(powerState.lastResult, fontSize = 12.sp, color = Color(0xFF38BDF8))
+                Spacer(Modifier.height(6.dp))
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        InternalDisplayPowerController.turnOffInternalPanelWithWatchdog(
+                            context = context,
+                            isExternalDisplayConnected = { SecondaryDisplayService.isExternalDisplayAttached() }
+                        )
+                    },
+                    enabled = powerState.shizukuServiceBound
+                ) { Text("Shizuku 真·关内屏") }
+
+                OutlinedButton(
+                    onClick = { InternalDisplayPowerController.restoreInternalPanel() },
+                    enabled = powerState.shizukuServiceBound
+                ) { Text("恢复亮屏") }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    InternalDisplayPowerController.launchOledBlackout(context, enablePointerCapture = false)
+                }) { Text("OLED 纯黑省电遮罩") }
+
+                OutlinedButton(onClick = {
+                    InternalDisplayPowerController.launchOledBlackout(context, enablePointerCapture = true)
+                }) { Text("OLED 黑屏 + 锁蓝牙鼠标") }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "提示：若 Shizuku 真息屏被 ROM HWC 联动断外屏，1.5s 看门狗会自动恢复并降级到 OLED 黑屏；也可连按两次「音量下键」随时亮屏。",
+                fontSize = 11.sp,
+                color = Color(0xFF94A3B8)
+            )
+        }
+
+        // Send Text / Clipboard to Remote PC
+        SectionCard(title = "文字 / 剪贴板直发远程电脑") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = textToSend,
+                    onValueChange = { textToSend = it },
+                    label = { Text("支持中文/密码/命令直接输入到 PC") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = {
+                        SecondaryDisplayService.sendUtf8Text(textToSend)
+                        textToSend = ""
+                    },
+                    enabled = textToSend.isNotEmpty() && streamState.status == StreamStatus.STREAMING
+                ) { Text("发送") }
+            }
+        }
+
+        // Emergency Virtual Touchpad on Phone Screen
+        SectionCard(title = "手机应急虚拟触控板") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(140.dp)
+                    .background(Color(0xFF0F172A), RoundedCornerShape(10.dp))
+                    .border(1.dp, Color(0xFF334155), RoundedCornerShape(10.dp))
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            SecondaryDisplayService.dispatchInputEvent(
+                                RemoteInputEvent.MouseMove(
+                                    dragAmount.x.roundToInt(),
+                                    dragAmount.y.roundToInt(),
+                                    "TOUCHPAD"
+                                )
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("单指滑动移动大屏光标", color = Color(0xFF64748B), fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        SecondaryDisplayService.dispatchInputEvent(RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_LEFT, true, "TOUCHPAD"))
+                        SecondaryDisplayService.dispatchInputEvent(RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_LEFT, false, "TOUCHPAD"))
+                    }
+                ) { Text("左键") }
+                OutlinedButton(
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        SecondaryDisplayService.dispatchInputEvent(RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_RIGHT, true, "TOUCHPAD"))
+                        SecondaryDisplayService.dispatchInputEvent(RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_RIGHT, false, "TOUCHPAD"))
+                    }
+                ) { Text("右键") }
+                OutlinedButton(
+                    onClick = { SecondaryDisplayService.dispatchInputEvent(RemoteInputEvent.MouseScroll(2, 0, "TOUCHPAD")) }
+                ) { Text("↑滚") }
+                OutlinedButton(
+                    onClick = { SecondaryDisplayService.dispatchInputEvent(RemoteInputEvent.MouseScroll(-2, 0, "TOUCHPAD")) }
+                ) { Text("↓滚") }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InputTab(hostManager: SunshineHostManager) {
+    val inputState by SecondaryDisplayService.inputState.collectAsState()
+    val serviceState by SecondaryDisplayService.serviceState.collectAsState()
+    val prefs by hostManager.preferences.collectAsState()
+    var selectedEvdevPaths by remember { mutableStateOf(setOf<String>()) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("双路线键鼠独占引擎", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+
+        SectionCard(title = "选择独占模式") {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                InputMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = inputState.selectedMode == mode,
+                        onClick = { SecondaryDisplayService.selectInputMode(mode) },
+                        label = { Text(mode.title, fontSize = 12.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(inputState.selectedMode.subtitle, fontSize = 12.sp, color = Color(0xFF94A3B8))
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "状态: ${inputState.statusText}",
+                fontSize = 13.sp,
+                color = if (inputState.active) Color(0xFF4ADE80) else Color(0xFFCBD5E1)
+            )
+            Spacer(Modifier.height(8.dp))
+
+            Text("鼠标灵敏度: ${"%.1f".format(prefs.mouseSensitivity)}x", fontSize = 12.sp)
+            Slider(
+                value = prefs.mouseSensitivity,
+                onValueChange = {
+                    hostManager.updatePreferences(prefs.copy(mouseSensitivity = it))
+                    SecondaryDisplayService.updateMouseSensitivity(it)
+                },
+                valueRange = 0.3f..3.0f
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { SecondaryDisplayService.refreshInputDevices() },
+                    enabled = serviceState.serviceRunning
+                ) { Text("刷新外设列表") }
+
+                if (inputState.active) {
+                    Button(
+                        onClick = { SecondaryDisplayService.stopInputGrab() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    ) { Text("紧急释放独占") }
+                }
+            }
+        }
+
+        SectionCard(title = "外设列表") {
+            when (inputState.selectedMode) {
+                InputMode.USB_HID -> {
+                    Text(
+                        text = "已内置通用 USB HID Report Descriptor 解析器，兼容罗技/雷蛇/雷柏/Keychron 等各品牌 2.4G 接收器与有线键鼠（免 Root）。",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    if (inputState.usbDevices.isEmpty()) {
+                        Text("未发现 USB HID 设备，请将 2.4G 接收器/切换器插到扩展坞后刷新。", fontSize = 12.sp, color = Color(0xFFFBBF24))
+                    } else {
+                        inputState.usbDevices.forEach { dev ->
+                            val grabbed = dev.id in inputState.grabbedDeviceIds && inputState.active
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .background(Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(dev.name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                    Text(dev.details, fontSize = 11.sp, color = Color(0xFF94A3B8))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(onClick = {
+                                    if (grabbed) SecondaryDisplayService.stopInputGrab()
+                                    else SecondaryDisplayService.startUsbGrab(dev.id)
+                                }) { Text(if (grabbed) "释放" else "独占") }
+                            }
+                        }
+                    }
+                }
+
+                InputMode.ROOT_EVDEV -> {
+                    if (!inputState.rootAvailable) {
+                        Text("未检测到 Root (su) 权限。授予 Root 权限后即可用纯蓝牙鼠标实现与 USB 相同的零跑屏真双焦点。", fontSize = 12.sp, color = Color(0xFFFBBF24))
+                    } else if (inputState.evdevDevices.isEmpty()) {
+                        Text("未发现蓝牙/USB 键鼠节点，请连接蓝牙键鼠后刷新。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    } else {
+                        Text("可同时勾选蓝牙鼠标 + 蓝牙键盘一并独占（手机触控屏已自动保护排除；Ctrl+Alt+Esc 随时释放）：", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        Spacer(Modifier.height(6.dp))
+                        inputState.evdevDevices.forEach { dev ->
+                            val checked = dev.id in selectedEvdevPaths
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                                    .background(Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        selectedEvdevPaths = if (checked) selectedEvdevPaths - dev.id else selectedEvdevPaths + dev.id
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        selectedEvdevPaths = if (it) selectedEvdevPaths + dev.id else selectedEvdevPaths - dev.id
+                                    }
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(dev.name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                    Text(dev.details, fontSize = 11.sp, color = Color(0xFF94A3B8))
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = { SecondaryDisplayService.startRootEvdevGrab(selectedEvdevPaths.toList()) },
+                            enabled = selectedEvdevPaths.isNotEmpty()
+                        ) { Text("启动 Root EVIOCGRAB 独占 (${selectedEvdevPaths.size} 设备)") }
+                    }
+                }
+
+                InputMode.POINTER_CAPTURE -> {
+                    Text(
+                        text = "在「大屏控制」页点击「OLED 黑屏 + 锁蓝牙鼠标」即可在免 Root 环境下锁死蓝牙鼠标不跑回手机屏。",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DiagnosticsTab(
+    hostManager: SunshineHostManager,
+    onRequestOverlayPermission: () -> Unit
+) {
+    val context = LocalContext.current
+    val serviceState by SecondaryDisplayService.serviceState.collectAsState()
+    val inputState by SecondaryDisplayService.inputState.collectAsState()
+    val powerState by InternalDisplayPowerController.state.collectAsState()
+    val prefs by hostManager.preferences.collectAsState()
+    val logs by DiagLogger.logs.collectAsState()
+    val oemProfile = remember { OemCompatibilityProfile.detect() }
+    val hasOverlayPerm = Settings.canDrawOverlays(context)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("诊断与多品牌机型适配", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+
+        // Permissions Card
+        SectionCard(title = "权限与底层状态") {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusBadge("悬浮窗", hasOverlayPerm)
+                StatusBadge("Shizuku", powerState.shizukuServiceBound)
+                StatusBadge("Root", inputState.rootAvailable)
+                StatusBadge("外接屏", serviceState.externalDisplay != null)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!hasOverlayPerm) {
+                    Button(onClick = onRequestOverlayPermission) { Text("授权悬浮窗") }
+                }
+                OutlinedButton(onClick = { InternalDisplayPowerController.requestShizukuPermission() }) {
+                    Text(if (powerState.shizukuPermissionGranted) "刷新 Shizuku" else "授权 Shizuku")
+                }
+            }
+            if (powerState.physicalDisplaySummary != "未检测") {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "物理屏: ${powerState.physicalDisplaySummary}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF94A3B8)
+                )
+            }
+        }
+
+        // OEM Compatibility Advisor Card
+        SectionCard(title = "机型 ROM 适配建议 (${oemProfile.family.displayName})") {
+            Text(
+                "${oemProfile.manufacturer} ${oemProfile.model} | Android ${oemProfile.androidVersion} (SDK ${oemProfile.sdkInt})",
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFF38BDF8)
+            )
+            Spacer(Modifier.height(6.dp))
+            oemProfile.recommendations.forEach { tip ->
+                Text("• $tip", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                Spacer(Modifier.height(4.dp))
+            }
+        }
+
+        // Offline Hardware Test Canvas Card
+        SectionCard(title = "无主机离线硬件自检 (HDMI + 键鼠 + 息屏)") {
+            Text(
+                "无需连接家里电脑，直接在外接显示器输出 60/120fps 测试画布和虚拟光标，用于验证线材分辨率、切微信后台保活与键鼠独占。",
+                fontSize = 12.sp,
+                color = Color(0xFF94A3B8)
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { SecondaryDisplayService.startDiagnosticCanvas(context, prefs.windowStrategy) },
+                    enabled = hasOverlayPerm
+                ) { Text("启动外接屏自检画布") }
+                if (serviceState.contentMode == ExternalContentMode.DIAGNOSTIC_CANVAS) {
+                    OutlinedButton(onClick = { SecondaryDisplayService.stopRemoteStream() }) {
+                        Text("关闭画布")
+                    }
+                }
+            }
+        }
+
+        // Logs & Copy Report
+        SectionCard(title = "诊断日志 (GitHub Issue 反馈)") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    val header = buildString {
+                        appendLine("Version: ${BuildConfig.VERSION_NAME}")
+                        appendLine("OEM: ${oemProfile.family.displayName}")
+                        appendLine("OverlayPerm: $hasOverlayPerm | WindowStrategy: ${prefs.windowStrategy}")
+                        appendLine("Shizuku: avail=${powerState.shizukuAvailable}, bound=${powerState.shizukuServiceBound}")
+                        appendLine("PhysicalDisplays: ${powerState.physicalDisplaySummary}")
+                        appendLine("HwcCoupling: ${powerState.colorOsCouplingDetected} | Root: ${inputState.rootAvailable}")
+                        appendLine("ExternalDisplay: ${serviceState.externalDisplay}")
+                    }
+                    val report = DiagLogger.exportReport(header)
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("ExtDesk Diagnostic Report", report))
+                    Toast.makeText(context, "已复制完整诊断报告到剪贴板", Toast.LENGTH_SHORT).show()
+                }) { Text("复制诊断报告") }
+
+                OutlinedButton(onClick = { DiagLogger.clear() }) { Text("清空") }
+            }
+            Spacer(Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF020617), RoundedCornerShape(8.dp))
+                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                    .padding(10.dp)
+            ) {
+                val recent = logs.takeLast(30)
+                Text(
+                    text = if (recent.isEmpty()) "暂无日志" else recent.joinToString("\n") { it.format() },
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFFCBD5E1)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF111827), RoundedCornerShape(14.dp))
+            .border(1.dp, Color(0xFF1F2937), RoundedCornerShape(14.dp))
+            .padding(14.dp)
+    ) {
+        Text(
+            text = title,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Color(0xFF38BDF8)
+        )
+        Spacer(Modifier.height(10.dp))
+        content()
+    }
+}
+
+@Composable
+private fun StatusBadge(label: String, ok: Boolean) {
+    val bg = if (ok) Color(0xFF064E3B) else Color(0xFF3F1D2B)
+    val fg = if (ok) Color(0xFF6EE7B7) else Color(0xFFFCA5A5)
+    Box(
+        modifier = Modifier
+            .background(bg, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+    ) {
+        Text(
+            text = "$label: ${if (ok) "OK" else "未就绪"}",
+            fontSize = 12.sp,
+            color = fg,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}

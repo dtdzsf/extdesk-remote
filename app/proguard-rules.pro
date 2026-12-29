@@ -1,0 +1,2 @@
+-keep class com.extdesk.remote.power.DisplayPowerUserService { *; }
+-keep class com.extdesk.remote.power.IDisplayPowerService** { *; }

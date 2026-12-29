@@ -1,0 +1,275 @@
+package com.extdesk.remote.stream
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.SystemClock
+import android.view.Surface
+import com.extdesk.remote.diag.DiagLogger
+import com.limelight.nvstream.av.video.VideoDecoderRenderer
+import com.limelight.nvstream.jni.MoonBridge
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Headless, zero-Activity-dependency hardware MediaCodec video decoder that renders
+ * Sunshine/Apollo H.264 / HEVC / AV1 streams directly onto an external display SurfaceView.
+ */
+class ExternalMediaCodecRenderer(
+    private val surface: Surface,
+    private val onStatsUpdate: (fps: Int, codecName: String) -> Unit
+) : VideoDecoderRenderer() {
+
+    companion object {
+        private const val TAG = "MediaCodecDec"
+    }
+
+    private var codec: MediaCodec? = null
+    private var outputThread: Thread? = null
+    private val running = AtomicBoolean(false)
+    private var codecNameLabel = "Unknown"
+    private var videoFormat = 0
+    private var configuredWidth = 1920
+    private var configuredHeight = 1080
+    private var configuredFps = 60
+
+    // Accumulate VPS/SPS/PPS parameter sets before submitting an IDR frame
+    private val csdBuffer = ByteArrayOutputStream(1024)
+    private var hasSubmittedFirstIdr = false
+
+    override fun getCapabilities(): Int {
+        // Direct submit avoids extra frame buffering in moonlight-common-c for lowest latency
+        return MoonBridge.CAPABILITY_DIRECT_SUBMIT
+    }
+
+    override fun setup(format: Int, width: Int, height: Int, redrawRate: Int): Int {
+        videoFormat = format
+        configuredWidth = width
+        configuredHeight = height
+        configuredFps = redrawRate.coerceIn(30, 240)
+        hasSubmittedFirstIdr = false
+        csdBuffer.reset()
+
+        val mime = when {
+            (format and MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0 -> MediaFormat.MIMETYPE_VIDEO_AV1
+            (format and MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+
+        val decoderInfo = selectBestHardwareDecoder(mime)
+        codecNameLabel = decoderInfo?.name ?: mime
+        DiagLogger.i(
+            TAG,
+            "Setting up decoder: mime=$mime, decoder=$codecNameLabel, ${width}x${height}@${configuredFps}Hz"
+        )
+
+        return try {
+            val mediaCodec = if (decoderInfo != null) {
+                MediaCodec.createByCodecName(decoderInfo.name)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
+
+            val mediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_MAX_WIDTH, width)
+                setInteger(MediaFormat.KEY_MAX_HEIGHT, height)
+                setInteger(MediaFormat.KEY_FRAME_RATE, configuredFps)
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time priority
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                if (Build.VERSION.SDK_INT >= 30) {
+                    // Request ultra-low-latency decoding on Android 11+ (Snapdragon/Dimensity/Exynos/Tensor)
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
+
+            try {
+                mediaCodec.configure(mediaFormat, surface, null, 0)
+            } catch (e: Throwable) {
+                // Fallback without vendor-sensitive keys (some OEMs reject KEY_OPERATING_RATE or KEY_LOW_LATENCY)
+                DiagLogger.w(TAG, "Low-latency configure failed (${e.message}), retrying basic MediaFormat")
+                val basicFormat = MediaFormat.createVideoFormat(mime, width, height)
+                mediaCodec.configure(basicFormat, surface, null, 0)
+            }
+
+            codec = mediaCodec
+            onStatsUpdate(0, codecNameLabel)
+            0
+        } catch (t: Throwable) {
+            DiagLogger.e(TAG, "MediaCodec setup failed for $mime", t)
+            -1
+        }
+    }
+
+    override fun start() {
+        val c = codec ?: return
+        try {
+            c.start()
+            running.set(true)
+            outputThread = Thread({ drainOutputLoop(c) }, "ExtDeskVideoOut").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+            DiagLogger.i(TAG, "MediaCodec started ($codecNameLabel)")
+        } catch (t: Throwable) {
+            DiagLogger.e(TAG, "MediaCodec start failed", t)
+        }
+    }
+
+    override fun stop() {
+        running.set(false)
+        outputThread?.interrupt()
+        outputThread = null
+        try {
+            codec?.stop()
+        } catch (_: Throwable) {
+        }
+        DiagLogger.i(TAG, "MediaCodec stopped")
+    }
+
+    override fun cleanup() {
+        running.set(false)
+        outputThread?.interrupt()
+        outputThread = null
+        try {
+            codec?.release()
+        } catch (_: Throwable) {
+        }
+        codec = null
+        DiagLogger.i(TAG, "MediaCodec released")
+    }
+
+    override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {
+        DiagLogger.i(TAG, "HDR mode changed: enabled=$enabled")
+    }
+
+    override fun submitDecodeUnit(
+        decodeUnitData: ByteArray,
+        decodeUnitLength: Int,
+        decodeUnitType: Int,
+        frameNumber: Int,
+        frameType: Int,
+        frameHostProcessingLatency: Char,
+        receiveTimeUs: Long,
+        enqueueTimeUs: Long
+    ): Int {
+        val c = codec ?: return MoonBridge.DR_OK
+        if (!running.get()) return MoonBridge.DR_OK
+
+        // Buffer codec configuration NALUs (VPS/SPS/PPS) and submit together with the IDR slice
+        if (decodeUnitType == MoonBridge.BUFFER_TYPE_VPS ||
+            decodeUnitType == MoonBridge.BUFFER_TYPE_SPS ||
+            decodeUnitType == MoonBridge.BUFFER_TYPE_PPS
+        ) {
+            csdBuffer.write(decodeUnitData, 0, decodeUnitLength)
+            return MoonBridge.DR_OK
+        }
+
+        // Wait until first IDR arrives before feeding P-frames
+        if (!hasSubmittedFirstIdr && frameType != MoonBridge.FRAME_TYPE_IDR) {
+            return MoonBridge.DR_NEED_IDR
+        }
+
+        return try {
+            // If we have buffered parameter sets (VPS/SPS/PPS), queue them first as CODEC_CONFIG
+            if (csdBuffer.size() > 0) {
+                val csdBytes = csdBuffer.toByteArray()
+                csdBuffer.reset()
+                val cfgIdx = c.dequeueInputBuffer(50_000L)
+                if (cfgIdx < 0) {
+                    return MoonBridge.DR_NEED_IDR
+                }
+                val cfgBuf = c.getInputBuffer(cfgIdx)
+                if (cfgBuf != null) {
+                    cfgBuf.clear()
+                    cfgBuf.put(csdBytes)
+                    c.queueInputBuffer(cfgIdx, 0, csdBytes.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                }
+            }
+
+            val inputIndex = c.dequeueInputBuffer(50_000L)
+            if (inputIndex < 0) {
+                DiagLogger.w(TAG, "Input buffer starvation on frame #$frameNumber -> requesting IDR")
+                return MoonBridge.DR_NEED_IDR
+            }
+
+            val inputBuffer = c.getInputBuffer(inputIndex) ?: return MoonBridge.DR_NEED_IDR
+            inputBuffer.clear()
+            inputBuffer.put(decodeUnitData, 0, decodeUnitLength)
+
+            val flags = if (frameType == MoonBridge.FRAME_TYPE_IDR) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            val ptsUs = if (receiveTimeUs > 0) receiveTimeUs else SystemClock.elapsedRealtimeNanos() / 1000L
+            c.queueInputBuffer(inputIndex, 0, decodeUnitLength, ptsUs, flags)
+
+            if (frameType == MoonBridge.FRAME_TYPE_IDR) {
+                hasSubmittedFirstIdr = true
+            }
+            MoonBridge.DR_OK
+        } catch (t: Throwable) {
+            DiagLogger.w(TAG, "submitDecodeUnit error on frame #$frameNumber: ${t.message}")
+            MoonBridge.DR_NEED_IDR
+        }
+    }
+
+    private fun drainOutputLoop(c: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        var frameCount = 0
+        var lastFpsTs = SystemClock.elapsedRealtime()
+
+        while (running.get()) {
+            try {
+                val outIndex = c.dequeueOutputBuffer(info, 25_000L)
+                if (outIndex >= 0) {
+                    // Render immediately to the external display Surface (lowest possible latency)
+                    c.releaseOutputBuffer(outIndex, true)
+                    frameCount++
+
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastFpsTs >= 1000L) {
+                        onStatsUpdate(frameCount, codecNameLabel)
+                        frameCount = 0
+                        lastFpsTs = now
+                    }
+                } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    DiagLogger.i(TAG, "Output format changed: ${c.outputFormat}")
+                }
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    DiagLogger.w(TAG, "drainOutputLoop error: ${t.message}")
+                }
+                break
+            }
+        }
+    }
+
+    private fun selectBestHardwareDecoder(mime: String): MediaCodecInfo? {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        val candidates = list.filter { info ->
+            !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+        }
+        // Prefer hardware-accelerated + low-latency decoders (works across Qualcomm, MediaTek, Exynos, Tensor)
+        return candidates
+            .sortedWith(
+                compareByDescending<MediaCodecInfo> { info ->
+                    if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else true
+                }.thenByDescending { info ->
+                    try {
+                        val caps = info.getCapabilitiesForType(mime)
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                        } else {
+                            false
+                        }
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }.thenBy { info ->
+                    // Deprioritize software Google decoders unless no hardware codec exists
+                    info.name.startsWith("c2.android.", ignoreCase = true) ||
+                        info.name.startsWith("OMX.google.", ignoreCase = true)
+                }
+            )
+            .firstOrNull()
+    }
+}
