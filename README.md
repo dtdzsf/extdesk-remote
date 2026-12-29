@@ -1,4 +1,8 @@
-# ExtDesk Remote
+<p align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="ExtDesk Remote Icon" />
+</p>
+
+<h1 align="center">ExtDesk Remote</h1>
 
 **让任意支持 USB-C 视频输出（DP Alt Mode）的 Android 手机，无需三星 DeX 也能外接显示器变身独立、满屏、双焦点、可息屏的 Sunshine / Apollo 远程桌面终端。**
 
