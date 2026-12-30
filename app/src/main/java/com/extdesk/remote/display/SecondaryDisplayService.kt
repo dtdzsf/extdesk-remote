@@ -43,7 +43,9 @@ import com.extdesk.remote.stream.StreamSessionState
 import com.extdesk.remote.stream.StreamStatus
 import com.extdesk.remote.ui.MainActivity
 import com.limelight.binding.crypto.AndroidCryptoProvider
+import com.limelight.nvstream.http.ComputerDetails
 import com.limelight.nvstream.http.NvApp
+import com.limelight.nvstream.http.NvHTTP
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,6 +103,7 @@ class SecondaryDisplayService : Service() {
         const val ACTION_STOP = "com.extdesk.remote.ACTION_STOP"
         const val ACTION_WAKE_INTERNAL = "com.extdesk.remote.ACTION_WAKE_INTERNAL"
         const val ACTION_STOP_STREAM = "com.extdesk.remote.ACTION_STOP_STREAM"
+        const val ACTION_QUIT_SESSION = "com.extdesk.remote.ACTION_QUIT_SESSION"
 
         private val _serviceState = MutableStateFlow(ServiceRuntimeState())
         val serviceState: StateFlow<ServiceRuntimeState> = _serviceState.asStateFlow()
@@ -157,7 +160,11 @@ class SecondaryDisplayService : Service() {
         }
 
         fun stopRemoteStream() {
-            instance?.stopActiveStreamAndDetach("user_requested")
+            instance?.stopActiveStreamAndDetach("user_pause_stream")
+        }
+
+        fun quitRemoteSession() {
+            instance?.stopAndQuitRemoteSession()
         }
 
         fun sendUtf8Text(text: String) {
@@ -373,7 +380,11 @@ class SecondaryDisplayService : Service() {
                 return START_STICKY
             }
             ACTION_STOP_STREAM -> {
-                stopActiveStreamAndDetach("notification_action")
+                stopActiveStreamAndDetach("notification_pause")
+                return START_STICKY
+            }
+            ACTION_QUIT_SESSION -> {
+                stopAndQuitRemoteSession()
                 return START_STICKY
             }
         }
@@ -700,6 +711,28 @@ class SecondaryDisplayService : Service() {
         }
     }
 
+    private fun stopAndQuitRemoteSession() {
+        val req = activeStreamRequest
+        stopActiveStreamAndDetach("user_quit_and_close_vdisplay")
+        if (req == null) return
+
+        Thread({
+            try {
+                val http = NvHTTP(
+                    ComputerDetails.AddressTuple(req.host.address, req.host.httpPort),
+                    req.host.httpsPort,
+                    req.uniqueId,
+                    req.host.getServerCertificate(),
+                    req.cryptoProvider
+                )
+                val ok = http.quitApp()
+                DiagLogger.i(TAG, "Sent /cancel (quitApp) to ${req.host.name} -> ok=$ok (virtual display closed)")
+            } catch (t: Throwable) {
+                DiagLogger.w(TAG, "Failed to send /cancel (quitApp) to ${req.host.name}: ${t.message}")
+            }
+        }, "ExtDeskQuitApp").start()
+    }
+
     private fun stopActiveStreamAndDetach(reason: String = "unspecified") {
         if (mountedView != null || fallbackPresentation != null) {
             DiagLogger.i(TAG, "Detaching external display content (reason=$reason)")
@@ -779,8 +812,8 @@ class SecondaryDisplayService : Service() {
             this, 1, Intent(this, SecondaryDisplayService::class.java).setAction(ACTION_WAKE_INTERNAL),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val stopStreamIntent = PendingIntent.getService(
-            this, 2, Intent(this, SecondaryDisplayService::class.java).setAction(ACTION_STOP_STREAM),
+        val quitSessionIntent = PendingIntent.getService(
+            this, 2, Intent(this, SecondaryDisplayService::class.java).setAction(ACTION_QUIT_SESSION),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -791,7 +824,7 @@ class SecondaryDisplayService : Service() {
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_lock_idle_lock, "亮屏", wakeIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开外接屏", stopStreamIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "结束会话关副屏", quitSessionIntent)
             .build()
     }
 }

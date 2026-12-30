@@ -470,6 +470,20 @@ private fun HostsTab(
                                         }
                                     }
                                 }) { Text("选择应用投外接屏") }
+
+                                OutlinedButton(onClick = {
+                                    scope.launch {
+                                        busyMessage = "正在关闭 ${host.name} 远程会话与虚拟屏..."
+                                        SecondaryDisplayService.stopRemoteStream()
+                                        val ok = hostManager.quitApp(host)
+                                        busyMessage = null
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "已关闭远程会话并卸载虚拟显示器" else "主机当前没有运行中的会话或关闭失败",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }) { Text("结束会话(关虚拟屏)") }
                             }
 
                             TextButton(onClick = { hostManager.removeHost(host.id) }) {
@@ -742,12 +756,24 @@ private fun ControlTab(hostManager: SunshineHostManager) {
             }
 
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (serviceState.overlayAttached || streamState.status != StreamStatus.IDLE) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (serviceState.contentMode == ExternalContentMode.REMOTE_STREAM || streamState.status != StreamStatus.IDLE) {
+                    Button(
+                        onClick = { SecondaryDisplayService.quitRemoteSession() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                    ) { Text("断开并关闭虚拟屏") }
+
+                    OutlinedButton(
+                        onClick = { SecondaryDisplayService.stopRemoteStream() }
+                    ) { Text("仅暂停串流") }
+                } else if (serviceState.overlayAttached) {
                     Button(
                         onClick = { SecondaryDisplayService.stopRemoteStream() },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
-                    ) { Text("断开外接屏输出") }
+                    ) { Text("关闭外接屏画布") }
                 }
                 OutlinedButton(onClick = { SecondaryDisplayService.ensureStarted(context) }) {
                     Text("重新扫描显示器")
