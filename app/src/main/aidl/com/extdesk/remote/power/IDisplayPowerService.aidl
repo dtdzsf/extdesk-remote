@@ -1,10 +1,9 @@
 package com.extdesk.remote.power;
 
+import android.os.ParcelFileDescriptor;
+
 interface IDisplayPowerService {
-    /**
-     * Queries physical display IDs discovered via DisplayControl / SurfaceControl.
-     * Returns formatted diagnostic info string.
-     */
+    /** Queries physical display IDs discovered via DisplayControl / SurfaceControl. */
     String queryPhysicalDisplays() = 1;
 
     /**
@@ -14,8 +13,18 @@ interface IDisplayPowerService {
      */
     String setInternalDisplayPower(boolean powerOn) = 2;
 
+    /** Runs the native evdev helper with --list under the Shizuku (shell) identity. */
+    String listInputDevices(String helperBinaryPath) = 3;
+
     /**
-     * Destroys the UserService cleanly (Shizuku reserved transaction code).
+     * Starts an exclusive EVIOCGRAB on the given /dev/input/eventX nodes under the Shizuku
+     * (shell) identity. Returns the read end of a pipe streaming the helper's event lines.
      */
+    ParcelFileDescriptor startInputGrab(String helperBinaryPath, in String[] eventPaths) = 4;
+
+    /** Stops the active grab and releases EVIOCGRAB. */
+    void stopInputGrab() = 5;
+
+    /** Destroys the UserService cleanly (Shizuku reserved transaction code). */
     void destroy() = 16777114;
 }

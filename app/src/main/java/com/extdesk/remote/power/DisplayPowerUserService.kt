@@ -3,7 +3,9 @@ package com.extdesk.remote.power
 import android.annotation.SuppressLint
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.io.File
 import java.lang.reflect.Method
 
 /**
@@ -59,7 +61,99 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Shizuku (shell UID) evdev exclusive grab: no root needed on most ROMs,
+    // because the shell user can read /dev/input (same as `adb shell getevent`).
+    // ---------------------------------------------------------------------
+
+    @Volatile
+    private var grabProcess: Process? = null
+
+    private fun prepareHelper(srcPath: String): String {
+        val src = File(srcPath)
+        val dst = File("/data/local/tmp/extdesk_evdev_grabber")
+        return try {
+            if (!dst.exists() || dst.length() != src.length()) {
+                src.inputStream().use { input -> dst.outputStream().use { out -> input.copyTo(out) } }
+            }
+            dst.setReadable(true, false)
+            dst.setExecutable(true, false)
+            dst.absolutePath
+        } catch (t: Throwable) {
+            Log.w(TAG, "Helper copy to /data/local/tmp failed, executing in place: ${t.message}")
+            if (dst.exists()) dst.absolutePath else srcPath
+        }
+    }
+
+    override fun listInputDevices(helperBinaryPath: String): String {
+        return try {
+            val bin = prepareHelper(helperBinaryPath)
+            val p = ProcessBuilder(bin, "--list").redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText()
+            p.waitFor()
+            out
+        } catch (t: Throwable) {
+            "ERR: ${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+
+    override fun startInputGrab(helperBinaryPath: String, eventPaths: Array<String>): ParcelFileDescriptor? {
+        stopInputGrab()
+        val safe = eventPaths.filter { Regex("^/dev/input/event[0-9]+$").matches(it) }
+        if (safe.isEmpty()) return null
+        return try {
+            val bin = prepareHelper(helperBinaryPath)
+            val p = ProcessBuilder(listOf(bin, "--grab") + safe).redirectErrorStream(true).start()
+            grabProcess = p
+            val pipe = ParcelFileDescriptor.createPipe()
+            val readSide = pipe[0]
+            val writeSide = pipe[1]
+            Thread({
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { out ->
+                        p.inputStream.use { input ->
+                            val buf = ByteArray(4096)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                out.flush()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // App side closed the pipe -> release the grab below
+                } finally {
+                    try {
+                        p.destroy()
+                    } catch (_: Throwable) {
+                    }
+                    if (grabProcess === p) grabProcess = null
+                }
+            }, "ShizukuEvdevPump").start()
+            readSide
+        } catch (t: Throwable) {
+            Log.e(TAG, "startInputGrab failed", t)
+            null
+        }
+    }
+
+    override fun stopInputGrab() {
+        val p = grabProcess ?: return
+        grabProcess = null
+        try {
+            p.outputStream.write("QUIT\n".toByteArray())
+            p.outputStream.flush()
+        } catch (_: Throwable) {
+        }
+        try {
+            p.destroy()
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun destroy() {
+        stopInputGrab()
         System.exit(0)
     }
 

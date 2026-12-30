@@ -45,6 +45,9 @@ object InternalDisplayPowerController {
 
     private var watchdogRunnable: Runnable? = null
 
+    /** Privileged Shizuku (shell UID) service, also used for non-root evdev grabbing. */
+    fun privilegedService(): IDisplayPowerService? = powerService
+
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
             ComponentName(BuildConfig.APPLICATION_ID, DisplayPowerUserService::class.java.name)
@@ -70,6 +73,7 @@ object InternalDisplayPowerController {
                     shizukuServiceBound = true,
                     physicalDisplaySummary = info
                 )
+                com.extdesk.remote.display.SecondaryDisplayService.refreshInputDevices()
             }
         }
 

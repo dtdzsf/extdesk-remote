@@ -27,7 +27,8 @@ sealed class RemoteInputEvent {
 
 enum class InputMode(val title: String, val subtitle: String) {
     USB_HID("USB HID 独占 (免Root)", "通过扩展坞 USB 接口夺权，系统完全不可见"),
-    ROOT_EVDEV("Root 蓝牙/Evdev 独占", "通过 EVIOCGRAB 独占蓝牙键鼠节点，真双焦点"),
+    SHIZUKU_EVDEV("Shizuku 蓝牙独占 (免Root·实验)", "以 Shizuku(ADB) 身份对蓝牙键鼠执行 EVIOCGRAB，无需 Root 即可真双焦点"),
+    ROOT_EVDEV("Root 蓝牙/Evdev 独占", "通过 su 对蓝牙键鼠节点执行 EVIOCGRAB，真双焦点"),
     POINTER_CAPTURE("PointerCapture 兜底 (免Root)", "前台/黑屏遮罩锁定蓝牙鼠标不跑回手机")
 }
 

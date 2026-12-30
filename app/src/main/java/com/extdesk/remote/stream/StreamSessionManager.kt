@@ -301,7 +301,7 @@ class StreamSessionManager(private val context: Context) {
             is RemoteInputEvent.KeyEvent -> {
                 val vk = when (event.source) {
                     "USB-KB" -> KeycodeMapper.usbHidToWindowsVk(event.code)
-                    "ROOT-EV" -> KeycodeMapper.linuxEvdevToWindowsVk(event.code)
+                    "ROOT-EV", "SHZ-EV" -> KeycodeMapper.linuxEvdevToWindowsVk(event.code)
                     "BT-CAP" -> KeycodeMapper.androidKeycodeToWindowsVk(event.code)
                     else -> 0
                 }

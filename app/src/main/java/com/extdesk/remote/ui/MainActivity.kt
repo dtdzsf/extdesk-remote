@@ -147,10 +147,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        DiagLogger.i("Main", "MainActivity resumed (foreground)")
         InternalDisplayPowerController.refreshShizukuStatus()
         if (Settings.canDrawOverlays(this)) {
             SecondaryDisplayService.ensureStarted(this)
         }
+    }
+
+    override fun onStop() {
+        DiagLogger.i("Main", "MainActivity stopped (background)")
+        super.onStop()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -899,13 +905,36 @@ private fun InputTab(hostManager: SunshineHostManager) {
                     }
                 }
 
-                InputMode.ROOT_EVDEV -> {
-                    if (!inputState.rootAvailable) {
-                        Text("未检测到 Root (su) 权限。授予 Root 权限后即可用纯蓝牙鼠标实现与 USB 相同的零跑屏真双焦点。", fontSize = 12.sp, color = Color(0xFFFBBF24))
+                InputMode.SHIZUKU_EVDEV, InputMode.ROOT_EVDEV -> {
+                    val isShizukuMode = inputState.selectedMode == InputMode.SHIZUKU_EVDEV
+                    val backendReady = if (isShizukuMode) inputState.shizukuReady else inputState.rootAvailable
+                    if (!backendReady) {
+                        Text(
+                            text = if (isShizukuMode) {
+                                "Shizuku 服务尚未就绪。请先在「诊断适配」页完成 Shizuku 授权，即可免 Root 尝试独占蓝牙鼠标。"
+                            } else {
+                                "未检测到 Root (su) 权限。授予 Root 权限后即可用纯蓝牙鼠标实现与 USB 相同的零跑屏真双焦点。"
+                            },
+                            fontSize = 12.sp,
+                            color = Color(0xFFFBBF24)
+                        )
                     } else if (inputState.evdevDevices.isEmpty()) {
-                        Text("未发现蓝牙/USB 键鼠节点，请连接蓝牙键鼠后刷新。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        Text(
+                            text = if (isShizukuMode) {
+                                "未扫描到蓝牙/USB 键鼠节点。请先连接蓝牙鼠标后点「刷新外设列表」（部分新系统若限制 Shell 访问 /dev/input，可切到 Root 模式或查看诊断日志）。"
+                            } else {
+                                "未发现蓝牙/USB 键鼠节点，请连接蓝牙键鼠后刷新。"
+                            },
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8)
+                        )
                     } else {
-                        Text("可同时勾选蓝牙鼠标 + 蓝牙键盘一并独占（手机触控屏已自动保护排除；Ctrl+Alt+Esc 随时释放）：", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        val modeLabel = if (isShizukuMode) "Shizuku (免Root)" else "Root"
+                        Text(
+                            text = "已通过 $modeLabel 扫描到以下键鼠节点，可多选蓝牙鼠标 + 键盘同时独占（手机触控屏已自动排除；按 Ctrl+Alt+Esc 随时释放）：",
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8)
+                        )
                         Spacer(Modifier.height(6.dp))
                         inputState.evdevDevices.forEach { dev ->
                             val checked = dev.id in selectedEvdevPaths
@@ -934,9 +963,14 @@ private fun InputTab(hostManager: SunshineHostManager) {
                         }
                         Spacer(Modifier.height(8.dp))
                         Button(
-                            onClick = { SecondaryDisplayService.startRootEvdevGrab(selectedEvdevPaths.toList()) },
+                            onClick = {
+                                SecondaryDisplayService.startEvdevGrab(
+                                    selectedEvdevPaths.toList(),
+                                    inputState.selectedMode
+                                )
+                            },
                             enabled = selectedEvdevPaths.isNotEmpty()
-                        ) { Text("启动 Root EVIOCGRAB 独占 (${selectedEvdevPaths.size} 设备)") }
+                        ) { Text("启动 $modeLabel EVIOCGRAB 独占 (${selectedEvdevPaths.size} 设备)") }
                     }
                 }
 

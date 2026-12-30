@@ -9,7 +9,7 @@ class ExtDeskApp : Application() {
         super.onCreate()
         DiagLogger.i(
             "App",
-            "ExtDesk PoC started | ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+            "ExtDesk Remote v${BuildConfig.VERSION_NAME} started | ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
         )
     }
 }

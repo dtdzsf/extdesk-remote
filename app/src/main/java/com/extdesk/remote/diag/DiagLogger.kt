@@ -66,7 +66,7 @@ object DiagLogger {
     }
 
     fun exportReport(extraHeader: String = ""): String = buildString {
-        appendLine("=== ExtDesk Remote Phase 1 PoC Diagnostic Report ===")
+        appendLine("=== ExtDesk Remote Diagnostic Report ===")
         appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
         appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
         appendLine("Fingerprint: ${Build.FINGERPRINT}")

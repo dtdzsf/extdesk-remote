@@ -6,12 +6,15 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Presentation
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -151,7 +154,7 @@ class SecondaryDisplayService : Service() {
         }
 
         fun stopRemoteStream() {
-            instance?.stopActiveStreamAndDetach()
+            instance?.stopActiveStreamAndDetach("user_requested")
         }
 
         fun sendUtf8Text(text: String) {
@@ -175,6 +178,7 @@ class SecondaryDisplayService : Service() {
         fun selectInputMode(mode: InputMode) {
             instance?.inputCoordinator?.selectMode(mode)
             instance?.syncStates()
+            instance?.refreshInputDevicesAsync()
         }
 
         fun startUsbGrab(deviceId: String) {
@@ -182,8 +186,8 @@ class SecondaryDisplayService : Service() {
             instance?.syncStates()
         }
 
-        fun startRootEvdevGrab(paths: List<String>) {
-            instance?.inputCoordinator?.startRootEvdevGrab(paths)
+        fun startEvdevGrab(paths: List<String>, mode: InputMode) {
+            instance?.inputCoordinator?.startEvdevGrab(paths, mode)
             instance?.syncStates()
         }
 
@@ -205,6 +209,18 @@ class SecondaryDisplayService : Service() {
     private var streamManager: StreamSessionManager? = null
     private var streamStateCollectorThread: Thread? = null
 
+    private val usbHotplugReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == UsbManager.ACTION_USB_DEVICE_ATTACHED ||
+                action == UsbManager.ACTION_USB_DEVICE_DETACHED
+            ) {
+                DiagLogger.i(TAG, "USB event: $action -> rescanning input devices")
+                refreshInputDevicesAsync()
+            }
+        }
+    }
+
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
             DiagLogger.i(TAG, "Display added: #$displayId")
@@ -214,7 +230,7 @@ class SecondaryDisplayService : Service() {
         override fun onDisplayRemoved(displayId: Int) {
             DiagLogger.w(TAG, "Display removed: #$displayId")
             if (_serviceState.value.externalDisplay?.displayId == displayId) {
-                stopActiveStreamAndDetach()
+                stopActiveStreamAndDetach("external_display_removed")
                 InternalDisplayPowerController.onExternalDisplayDetached()
                 scanExternalDisplay()
             }
@@ -267,8 +283,18 @@ class SecondaryDisplayService : Service() {
         }, "StreamStateSync").apply { start() }
 
         displayManager.registerDisplayListener(displayListener, mainHandler)
+        val usbFilter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbHotplugReceiver, usbFilter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(usbHotplugReceiver, usbFilter)
+        }
         _serviceState.value = _serviceState.value.copy(serviceRunning = true)
-        DiagLogger.i(TAG, "SecondaryDisplayService v1.0 created")
+        DiagLogger.i(TAG, "SecondaryDisplayService created")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -282,7 +308,7 @@ class SecondaryDisplayService : Service() {
                 return START_STICKY
             }
             ACTION_STOP_STREAM -> {
-                stopActiveStreamAndDetach()
+                stopActiveStreamAndDetach("notification_action")
                 return START_STICKY
             }
         }
@@ -305,11 +331,15 @@ class SecondaryDisplayService : Service() {
     override fun onDestroy() {
         DiagLogger.i(TAG, "SecondaryDisplayService destroying")
         InternalDisplayPowerController.restoreInternalPanel()
-        stopActiveStreamAndDetach()
+        stopActiveStreamAndDetach("service_destroyed")
         inputCoordinator?.destroy()
         inputCoordinator = null
         streamStateCollectorThread?.interrupt()
         streamStateCollectorThread = null
+        try {
+            unregisterReceiver(usbHotplugReceiver)
+        } catch (_: Throwable) {
+        }
         try {
             displayManager.unregisterDisplayListener(displayListener)
         } catch (_: Throwable) {
@@ -366,7 +396,7 @@ class SecondaryDisplayService : Service() {
     }
 
     private fun mountDiagnosticCanvas(strategy: ExternalWindowStrategy) {
-        stopActiveStreamAndDetach()
+        stopActiveStreamAndDetach("switching_to_diagnostic_canvas")
         val display = scanExternalDisplay()
         val info = _serviceState.value.externalDisplay
         if (display == null || info == null) {
@@ -398,7 +428,7 @@ class SecondaryDisplayService : Service() {
     }
 
     private fun mountRemoteStream(req: PendingStreamRequest) {
-        stopActiveStreamAndDetach()
+        stopActiveStreamAndDetach("switching_to_remote_stream")
         val display = scanExternalDisplay()
         val info = _serviceState.value.externalDisplay
         if (display == null || info == null) {
@@ -516,7 +546,10 @@ class SecondaryDisplayService : Service() {
         }
     }
 
-    private fun stopActiveStreamAndDetach() {
+    private fun stopActiveStreamAndDetach(reason: String = "unspecified") {
+        if (mountedView != null || fallbackPresentation != null) {
+            DiagLogger.i(TAG, "Detaching external display content (reason=$reason)")
+        }
         streamManager?.stopStream()
         diagCanvasView?.stopRendering()
         diagCanvasView = null
