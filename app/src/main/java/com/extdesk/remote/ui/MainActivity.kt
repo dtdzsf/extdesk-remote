@@ -866,6 +866,51 @@ private fun InputTab(hostManager: SunshineHostManager) {
                     ) { Text("紧急释放独占") }
                 }
             }
+
+            if (inputState.selectedMode == InputMode.SHIZUKU_EVDEV || inputState.selectedMode == InputMode.ROOT_EVDEV) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("蓝牙切回自动重新独占", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            if (inputState.autoRegrabPausedByUser) {
+                                "当前已手动释放；再次点「启动独占」后恢复自动重连"
+                            } else {
+                                "双模键鼠从办公电脑切回手机蓝牙时自动重新 EVIOCGRAB，免碰手机"
+                            },
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
+                    Switch(
+                        checked = inputState.autoRegrabEnabled,
+                        onCheckedChange = { SecondaryDisplayService.setAutoRegrabEnabled(it) }
+                    )
+                }
+
+                if (inputState.rememberedEvdevSignatures.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "已记住设备: ${inputState.rememberedEvdevSignatures.joinToString(", ") { it.substringBefore('|') }}",
+                            fontSize = 11.sp,
+                            color = Color(0xFF38BDF8),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { SecondaryDisplayService.clearRememberedDevices() }) {
+                            Text("清除记忆", fontSize = 11.sp, color = Color(0xFFF87171))
+                        }
+                    }
+                }
+            }
         }
 
         SectionCard(title = "外设列表") {
@@ -931,20 +976,29 @@ private fun InputTab(hostManager: SunshineHostManager) {
                     } else {
                         val modeLabel = if (isShizukuMode) "Shizuku (免Root)" else "Root"
                         Text(
-                            text = "已通过 $modeLabel 扫描到以下键鼠节点，可多选蓝牙鼠标 + 键盘同时独占（手机触控屏已自动排除；按 Ctrl+Alt+Esc 随时释放）：",
+                            text = "已通过 $modeLabel 扫描到以下键鼠节点，可多选蓝牙鼠标 + 键盘同时独占（支持高精度滚轮，启动后自动记住用于蓝牙重连；Ctrl+Alt+Esc 随时释放）：",
                             fontSize = 12.sp,
                             color = Color(0xFF94A3B8)
                         )
                         Spacer(Modifier.height(6.dp))
                         inputState.evdevDevices.forEach { dev ->
-                            val checked = dev.id in selectedEvdevPaths
+                            val isGrabbedNow = dev.id in inputState.grabbedDeviceIds && inputState.active
+                            val isRemembered = dev.signature in inputState.rememberedEvdevSignatures
+                            val checked = dev.id in selectedEvdevPaths || isGrabbedNow
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 3.dp)
-                                    .background(Color(0xFF1E293B), RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (isGrabbedNow) Color(0xFF064E3B) else Color(0xFF1E293B),
+                                        RoundedCornerShape(10.dp)
+                                    )
                                     .clickable {
-                                        selectedEvdevPaths = if (checked) selectedEvdevPaths - dev.id else selectedEvdevPaths + dev.id
+                                        selectedEvdevPaths = if (dev.id in selectedEvdevPaths) {
+                                            selectedEvdevPaths - dev.id
+                                        } else {
+                                            selectedEvdevPaths + dev.id
+                                        }
                                     }
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -956,7 +1010,15 @@ private fun InputTab(hostManager: SunshineHostManager) {
                                     }
                                 )
                                 Column(Modifier.weight(1f)) {
-                                    Text(dev.name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                    Text(
+                                        text = dev.name + when {
+                                            isGrabbedNow -> " [独占中]"
+                                            isRemembered -> " [已记忆]"
+                                            else -> ""
+                                        },
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 14.sp
+                                    )
                                     Text(dev.details, fontSize = 11.sp, color = Color(0xFF94A3B8))
                                 }
                             }

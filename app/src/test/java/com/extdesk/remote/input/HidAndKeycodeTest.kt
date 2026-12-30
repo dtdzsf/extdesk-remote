@@ -96,4 +96,20 @@ class HidAndKeycodeTest {
         assertEquals(0x1B, KeycodeMapper.linuxEvdevToWindowsVk(1))  // KEY_ESC
         assertEquals(0x5B, KeycodeMapper.linuxEvdevToWindowsVk(125)) // KEY_LEFTMETA
     }
+
+    @Test
+    fun verifyRememberedDeviceMatchingAcrossEventRenumbering() {
+        val remembered = setOf(
+            "MX Master 3S B Mouse|046d:b035",
+            "VGN V98pro BT2 Keyboard|320f:5055"
+        )
+        // Reconnected Bluetooth devices assigned brand-new /dev/input/eventN numbers
+        val scanned = listOf(
+            InputDeviceCandidate("/dev/input/event19", "MX Master 3S B Mouse", "BLUETOOTH", "MOUSE(HiRes)", InputMode.SHIZUKU_EVDEV, "MX Master 3S B Mouse|046d:b035"),
+            InputDeviceCandidate("/dev/input/event20", "VGN V98pro BT2 Mouse", "BLUETOOTH", "MOUSE", InputMode.SHIZUKU_EVDEV, "VGN V98pro BT2 Mouse|320f:5055"),
+            InputDeviceCandidate("/dev/input/event21", "VGN V98pro BT2 Keyboard", "BLUETOOTH", "KEYBOARD", InputMode.SHIZUKU_EVDEV, "VGN V98pro BT2 Keyboard|320f:5055")
+        )
+        val matched = ExclusiveInputCoordinator.matchRememberedPaths(scanned, remembered)
+        assertEquals(listOf("/dev/input/event19", "/dev/input/event21"), matched)
+    }
 }

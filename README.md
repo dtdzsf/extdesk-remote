@@ -21,7 +21,7 @@
 - **后台副屏原生满屏渲染**：前台服务直接将 Moonlight 硬件解码画面（MediaCodec H.264 / HEVC / AV1）输出到外接显示器独立 `SurfaceView`（自动匹配显示器原生分辨率/刷新率，无黑边）；**手机可自由切回桌面、刷微信、回消息，外接屏 60/120fps 持续运行不中断**。
 - **四层可插拔键鼠独占（彻底解决鼠标跑屏与抢焦点）**：
   - **路线 1（免 Root 推荐）**：通过 Android 官方 `UsbManager.claimInterface(intf, true)` 剥离内核 `usbhid` 驱动，独占扩展坞上的 2.4G/有线键鼠（内置通用 **USB HID Report Descriptor 解析器**，适配各品牌鼠标）。Android 系统完全看不到这套键鼠，光标永不跑回手机屏，实现**真·物理双焦点**！
-  - **路线 2（免 Root 实验·纯蓝牙）**：利用已授权的 **Shizuku (ADB Shell)** 身份直接运行 `libevdev_grabber.so` 执行 `EVIOCGRAB`，**无需 Root 也无需 USB 扩展坞**即可尝试独占纯蓝牙键鼠（取决于系统对 Shell 访问 `/dev/input` 的策略）。
+  - **路线 2（免 Root 推荐·纯蓝牙已验证）**：利用已授权的 **Shizuku (ADB Shell)** 身份直接运行 `libevdev_grabber.so` 执行 `EVIOCGRAB`，**无需 Root 也无需 USB 扩展坞**即可独占纯蓝牙键鼠（已在 OnePlus 13 / Android 17 上实测验证同时独占 MX Master 3S + 蓝牙键盘！），并支持**蓝牙切回自动重新独占**与 **MX Master 3S 高精度滚轮（`REL_WHEEL_HI_RES`）**。
   - **路线 3（Root 纯蓝牙终极解）**：通过 `su` 运行原生 AArch64 `libevdev_grabber.so`，对蓝牙鼠标/键盘执行 `ioctl(EVIOCGRAB, 1)` 物理独占（自动排除手机触控屏，支持 `Ctrl+Alt+Esc` 紧急释放），双模鼠标切蓝牙即可零线材实现真双焦点。
   - **路线 4（免 Root 纯蓝牙兜底）**：`PointerCapture` 绑定 OLED 黑屏专注模式，在专注使用大屏期间锁死蓝牙鼠标不越界。
 - **双模式手机息屏（不断 HDMI）**：

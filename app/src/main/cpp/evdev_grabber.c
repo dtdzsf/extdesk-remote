@@ -1,13 +1,14 @@
 /*
  * evdev_grabber.c — Lightweight native Linux input exclusive grab helper for ExtDesk Remote.
  *
- * Usage:
- *   libevdev_grabber.so --list
- *       Lists candidate mouse/keyboard /dev/input/event* nodes (Bluetooth, USB, etc.).
- *   libevdev_grabber.so --grab /dev/input/eventX [/dev/input/eventY ...]
- *       Exclusively grabs specified nodes via ioctl(EVIOCGRAB, 1) and streams normalized
- *       events on stdout. Automatically releases grab on EOF/HUP on stdin, SIGTERM/SIGINT,
- *       or emergency hotkey Ctrl+Alt+Esc.
+ * Features:
+ *   - --list: Enumerates candidate mouse/keyboard /dev/input/event* nodes (Bluetooth, USB, etc.),
+ *     automatically excluding phone touchscreens (ABS_MT_POSITION_X).
+ *   - --grab <event_path> [...]: Exclusively grabs one or more nodes via ioctl(EVIOCGRAB, 1),
+ *     supporting high-resolution scrolling (REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES, e.g. Logitech
+ *     MX Master 3S MagSpeed) without double-scrolling, partial detach resilience (one device
+ *     disconnecting keeps remaining devices grabbed), stdin EOF/QUIT clean exit, and
+ *     emergency hotkey Ctrl+Alt+Esc.
  */
 
 #include <dirent.h>
@@ -24,7 +25,15 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#ifndef REL_WHEEL_HI_RES
+#define REL_WHEEL_HI_RES 0x0b
+#endif
+#ifndef REL_HWHEEL_HI_RES
+#define REL_HWHEEL_HI_RES 0x0c
+#endif
+
 #define MAX_GRAB_FDS 8
+#define WHEEL_DELTA 120
 #define BIT_TEST(bit, array) ((array[(bit) / 8] >> ((bit) % 8)) & 1)
 
 static volatile sig_atomic_t g_running = 1;
@@ -81,11 +90,15 @@ static int list_devices(void) {
         bool is_mouse = false;
         bool is_keyboard = false;
         bool is_touchscreen = false;
+        bool has_hires_scroll = false;
 
         if (has_rel) {
             ioctl(fd, EVIOCGBIT(EV_REL, sizeof(rel_bits)), rel_bits);
             if (BIT_TEST(REL_X, rel_bits) && BIT_TEST(REL_Y, rel_bits)) {
                 is_mouse = true;
+            }
+            if (BIT_TEST(REL_WHEEL_HI_RES, rel_bits) || BIT_TEST(REL_HWHEEL_HI_RES, rel_bits)) {
+                has_hires_scroll = true;
             }
         }
         if (has_key) {
@@ -107,8 +120,8 @@ static int list_devices(void) {
         // Skip internal phone touchscreen so user can never accidentally lock themselves out
         if ((is_mouse || is_keyboard) && !is_touchscreen) {
             const char *kind = (is_mouse && is_keyboard) ? "MOUSE+KB"
-                             : is_mouse ? "MOUSE" : "KEYBOARD";
-            // Sanitize pipe characters in device name
+                             : is_mouse ? (has_hires_scroll ? "MOUSE(HiRes)" : "MOUSE")
+                             : "KEYBOARD";
             for (char *p = name; *p; ++p) {
                 if (*p == '|' || *p == '\n' || *p == '\r') *p = ' ';
             }
@@ -135,6 +148,13 @@ static int map_mouse_button(uint16_t code) {
     }
 }
 
+typedef struct {
+    int fd;
+    char path[128];
+    bool has_hires_v;
+    bool has_hires_h;
+} GrabbedDevice;
+
 static int grab_devices(int count, char **paths) {
     if (count <= 0) {
         fprintf(stderr, "ERR: No device paths specified\n");
@@ -142,7 +162,7 @@ static int grab_devices(int count, char **paths) {
     }
     if (count > MAX_GRAB_FDS) count = MAX_GRAB_FDS;
 
-    int fds[MAX_GRAB_FDS];
+    GrabbedDevice devs[MAX_GRAB_FDS];
     int opened = 0;
 
     for (int i = 0; i < count; i++) {
@@ -156,8 +176,20 @@ static int grab_devices(int count, char **paths) {
             close(fd);
             continue;
         }
-        fds[opened++] = fd;
-        printf("GRABBED|%s\n", paths[i]);
+
+        uint8_t rel_bits[(REL_MAX + 7) / 8] = {0};
+        ioctl(fd, EVIOCGBIT(EV_REL, sizeof(rel_bits)), rel_bits);
+
+        devs[opened].fd = fd;
+        snprintf(devs[opened].path, sizeof(devs[opened].path), "%s", paths[i]);
+        devs[opened].has_hires_v = BIT_TEST(REL_WHEEL_HI_RES, rel_bits);
+        devs[opened].has_hires_h = BIT_TEST(REL_HWHEEL_HI_RES, rel_bits);
+
+        printf("GRABBED|%s|hiresV=%d|hiresH=%d\n",
+               devs[opened].path,
+               devs[opened].has_hires_v ? 1 : 0,
+               devs[opened].has_hires_h ? 1 : 0);
+        opened++;
     }
 
     if (opened == 0) {
@@ -167,21 +199,23 @@ static int grab_devices(int count, char **paths) {
 
     fflush(stdout);
 
-    struct pollfd pfds[MAX_GRAB_FDS + 1];
-    pfds[0].fd = STDIN_FILENO;
-    pfds[0].events = POLLIN | POLLHUP | POLLERR;
-
-    for (int i = 0; i < opened; i++) {
-        pfds[i + 1].fd = fds[i];
-        pfds[i + 1].events = POLLIN;
-    }
-
     bool ctrl_down = false;
     bool alt_down = false;
     int pending_dx = 0;
     int pending_dy = 0;
+    int pending_v_hires = 0;
+    int pending_h_hires = 0;
 
-    while (g_running) {
+    while (g_running && opened > 0) {
+        struct pollfd pfds[MAX_GRAB_FDS + 1];
+        pfds[0].fd = STDIN_FILENO;
+        pfds[0].events = POLLIN | POLLHUP | POLLERR;
+
+        for (int i = 0; i < opened; i++) {
+            pfds[i + 1].fd = devs[i].fd;
+            pfds[i + 1].events = POLLIN;
+        }
+
         int ret = poll(pfds, (nfds_t)(opened + 1), 200);
         if (ret < 0) {
             if (errno == EINTR) continue;
@@ -189,7 +223,7 @@ static int grab_devices(int count, char **paths) {
         }
         if (ret == 0) continue;
 
-        // Parent died or sent command on stdin -> cleanly exit and release grab
+        // Parent died or sent command on stdin -> cleanly exit and release all grabs
         if (pfds[0].revents & (POLLHUP | POLLERR)) {
             break;
         }
@@ -201,63 +235,83 @@ static int grab_devices(int count, char **paths) {
             if (strstr(cmd, "QUIT") != NULL) break;
         }
 
-        for (int i = 0; i < opened; i++) {
+        int i = 0;
+        while (i < opened) {
             if (pfds[i + 1].revents & (POLLHUP | POLLERR)) {
-                printf("DETACHED|%d\n", i);
+                // One device detached (e.g., mouse switched back to 2.4G) — release only that FD
+                // and keep any remaining devices grabbed!
+                printf("DETACHED|%s\n", devs[i].path);
                 fflush(stdout);
-                g_running = 0;
-                break;
+                ioctl(devs[i].fd, EVIOCGRAB, 0);
+                close(devs[i].fd);
+                for (int j = i; j < opened - 1; j++) {
+                    devs[j] = devs[j + 1];
+                    pfds[j + 1] = pfds[j + 2];
+                }
+                opened--;
+                continue;
             }
-            if (!(pfds[i + 1].revents & POLLIN)) continue;
 
-            struct input_event ev;
-            while (read(fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                if (ev.type == EV_REL) {
-                    if (ev.code == REL_X) {
-                        pending_dx += ev.value;
-                    } else if (ev.code == REL_Y) {
-                        pending_dy += ev.value;
-                    } else if (ev.code == REL_WHEEL) {
-                        printf("W|%d|0\n", ev.value);
-                    } else if (ev.code == REL_HWHEEL) {
-                        printf("W|0|%d\n", ev.value);
-                    }
-                } else if (ev.type == EV_KEY) {
-                    if (ev.value == 2) continue; // ignore autorepeat
-                    bool pressed = (ev.value == 1);
+            if (pfds[i + 1].revents & POLLIN) {
+                struct input_event ev;
+                while (read(devs[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_REL) {
+                        if (ev.code == REL_X) {
+                            pending_dx += ev.value;
+                        } else if (ev.code == REL_Y) {
+                            pending_dy += ev.value;
+                        } else if (ev.code == REL_WHEEL_HI_RES) {
+                            pending_v_hires += ev.value;
+                        } else if (ev.code == REL_HWHEEL_HI_RES) {
+                            pending_h_hires += ev.value;
+                        } else if (ev.code == REL_WHEEL && !devs[i].has_hires_v) {
+                            pending_v_hires += ev.value * WHEEL_DELTA;
+                        } else if (ev.code == REL_HWHEEL && !devs[i].has_hires_h) {
+                            pending_h_hires += ev.value * WHEEL_DELTA;
+                        }
+                    } else if (ev.type == EV_KEY) {
+                        if (ev.value == 2) continue; // ignore autorepeat
+                        bool pressed = (ev.value == 1);
 
-                    if (ev.code == KEY_LEFTCTRL || ev.code == KEY_RIGHTCTRL) ctrl_down = pressed;
-                    if (ev.code == KEY_LEFTALT || ev.code == KEY_RIGHTALT) alt_down = pressed;
+                        if (ev.code == KEY_LEFTCTRL || ev.code == KEY_RIGHTCTRL) ctrl_down = pressed;
+                        if (ev.code == KEY_LEFTALT || ev.code == KEY_RIGHTALT) alt_down = pressed;
 
-                    // Emergency ungrab hotkey: Ctrl + Alt + Esc
-                    if (pressed && ev.code == KEY_ESC && ctrl_down && alt_down) {
-                        printf("HOTKEY_UNGRAB\n");
-                        fflush(stdout);
-                        g_running = 0;
-                        break;
-                    }
+                        // Emergency ungrab hotkey: Ctrl + Alt + Esc
+                        if (pressed && ev.code == KEY_ESC && ctrl_down && alt_down) {
+                            printf("HOTKEY_UNGRAB\n");
+                            fflush(stdout);
+                            g_running = 0;
+                            break;
+                        }
 
-                    int btn = map_mouse_button(ev.code);
-                    if (btn != 0) {
-                        printf("B|%d|%d\n", btn, pressed ? 1 : 0);
-                    } else {
-                        printf("K|%u|%d\n", ev.code, pressed ? 1 : 0);
-                    }
-                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                    if (pending_dx != 0 || pending_dy != 0) {
-                        printf("M|%d|%d\n", pending_dx, pending_dy);
-                        pending_dx = 0;
-                        pending_dy = 0;
+                        int btn = map_mouse_button(ev.code);
+                        if (btn != 0) {
+                            printf("B|%d|%d\n", btn, pressed ? 1 : 0);
+                        } else {
+                            printf("K|%u|%d\n", ev.code, pressed ? 1 : 0);
+                        }
+                    } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                        if (pending_dx != 0 || pending_dy != 0) {
+                            printf("M|%d|%d\n", pending_dx, pending_dy);
+                            pending_dx = 0;
+                            pending_dy = 0;
+                        }
+                        if (pending_v_hires != 0 || pending_h_hires != 0) {
+                            printf("WH|%d|%d\n", pending_v_hires, pending_h_hires);
+                            pending_v_hires = 0;
+                            pending_h_hires = 0;
+                        }
                     }
                 }
+                fflush(stdout);
             }
-            fflush(stdout);
+            i++;
         }
     }
 
     for (int i = 0; i < opened; i++) {
-        ioctl(fds[i], EVIOCGRAB, 0);
-        close(fds[i]);
+        ioctl(devs[i].fd, EVIOCGRAB, 0);
+        close(devs[i].fd);
     }
     printf("RELEASED\n");
     fflush(stdout);

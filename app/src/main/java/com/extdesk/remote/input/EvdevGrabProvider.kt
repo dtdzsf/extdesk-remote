@@ -9,6 +9,7 @@ import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -19,13 +20,17 @@ enum class EvdevBackend(val label: String, val sourceTag: String) {
 
 /**
  * Runs the native libevdev_grabber.so helper to perform ioctl(EVIOCGRAB, 1) on Bluetooth
- * (or USB) /dev/input/eventX nodes, either via `su` (Root) or via the Shizuku shell-UID
- * UserService (no root needed on ROMs where the shell user can access /dev/input).
+ * (or USB) /dev/input/eventX nodes, either via Shizuku (shell UID, no root needed) or `su`.
+ *
+ * Supports high-resolution scrolling (REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES), partial detach
+ * resilience, and clean release via hotkey (Ctrl+Alt+Esc) or stop().
  */
 class EvdevGrabProvider(
     private val context: Context,
     private val onEvent: (RemoteInputEvent) -> Unit,
-    private val onStatusChanged: (Boolean, String) -> Unit
+    private val onStatusChanged: (Boolean, String) -> Unit,
+    private val onDeviceDetached: (String) -> Unit = {},
+    private val onHotkeyUngrab: () -> Unit = {}
 ) {
     companion object {
         private const val TAG = "Evdev"
@@ -34,6 +39,7 @@ class EvdevGrabProvider(
 
     private val running = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
+    private val activePaths = CopyOnWriteArraySet<String>()
     private var rootProcess: Process? = null
     private var shizukuStream: InputStream? = null
     private var readerThread: Thread? = null
@@ -44,6 +50,8 @@ class EvdevGrabProvider(
 
     private fun helperPath(): String =
         File(context.applicationInfo.nativeLibraryDir, "libevdev_grabber.so").absolutePath
+
+    fun getActiveGrabbedPaths(): Set<String> = activePaths.toSet()
 
     fun isRootAvailable(): Boolean {
         return try {
@@ -84,16 +92,19 @@ class EvdevGrabProvider(
         val mode = if (backend == EvdevBackend.ROOT) InputMode.ROOT_EVDEV else InputMode.SHIZUKU_EVDEV
         val list = mutableListOf<InputDeviceCandidate>()
         output.lineSequence().forEach { line ->
-            // Format: DEV|/dev/input/eventX|Device Name|BLUETOOTH|MOUSE|vid:pid
+            // Format: DEV|/dev/input/eventX|Device Name|BLUETOOTH|MOUSE(HiRes)|vid:pid
             val parts = line.split("|")
             if (parts.size >= 6 && parts[0] == "DEV") {
+                val name = parts[2]
+                val vidPid = parts[5]
                 list.add(
                     InputDeviceCandidate(
                         id = parts[1],
-                        name = parts[2],
+                        name = name,
                         transport = parts[3],
-                        details = "${parts[1]} | ${parts[3]} | ${parts[4]} | ${parts[5]}",
-                        mode = mode
+                        details = "${parts[1]} | ${parts[3]} | ${parts[4]} | $vidPid",
+                        mode = mode,
+                        signature = "$name|$vidPid"
                     )
                 )
             } else if (line.startsWith("ERR")) {
@@ -106,7 +117,7 @@ class EvdevGrabProvider(
 
     fun start(eventPaths: List<String>, backend: EvdevBackend) {
         stop()
-        val safePaths = eventPaths.filter { SAFE_PATH.matches(it) }
+        val safePaths = eventPaths.filter { SAFE_PATH.matches(it) }.distinct()
         if (safePaths.isEmpty()) {
             onStatusChanged(false, "未选择有效的设备节点")
             return
@@ -118,6 +129,7 @@ class EvdevGrabProvider(
         }
 
         lastError = null
+        activePaths.clear()
         val stream: InputStream = try {
             when (backend) {
                 EvdevBackend.ROOT -> {
@@ -166,7 +178,8 @@ class EvdevGrabProvider(
             } finally {
                 if (myGen == generation.get()) {
                     running.set(false)
-                    onStatusChanged(false, lastError ?: "${backend.label} 蓝牙独占已停止")
+                    activePaths.clear()
+                    onStatusChanged(false, lastError ?: "${backend.label} 蓝牙独占已停止（等待蓝牙切回自动重连）")
                 }
             }
         }, "EvdevReader-${backend.label}").apply { start() }
@@ -175,6 +188,7 @@ class EvdevGrabProvider(
     fun stop() {
         running.set(false)
         generation.incrementAndGet()
+        activePaths.clear()
 
         rootProcess?.let { p ->
             try {
@@ -214,8 +228,13 @@ class EvdevGrabProvider(
         when (parts[0]) {
             "GRABBED" -> {
                 val path = parts.getOrNull(1) ?: ""
-                DiagLogger.i(TAG, "EXCLUSIVELY GRABBED $path via ${backend.label} (EVIOCGRAB=1)")
-                onStatusChanged(true, "${backend.label} 蓝牙独占中: $path (Ctrl+Alt+Esc 紧急释放)")
+                val extra = parts.drop(2).joinToString(" ")
+                activePaths.add(path)
+                DiagLogger.i(TAG, "EXCLUSIVELY GRABBED $path via ${backend.label} (EVIOCGRAB=1) $extra")
+                onStatusChanged(
+                    true,
+                    "${backend.label} 蓝牙独占中 (${activePaths.size} 设备: ${activePaths.joinToString(", ") { it.substringAfterLast('/') }})"
+                )
             }
             "M" -> {
                 val dx = parts.getOrNull(1)?.toIntOrNull() ?: 0
@@ -226,10 +245,15 @@ class EvdevGrabProvider(
                 val btn = parts.getOrNull(1)?.toIntOrNull() ?: return
                 onEvent(RemoteInputEvent.MouseButton(btn, parts.getOrNull(2) == "1", src))
             }
+            "WH" -> {
+                val v = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                val h = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                onEvent(RemoteInputEvent.MouseScroll(v, h, src, isHighRes = true))
+            }
             "W" -> {
                 val v = parts.getOrNull(1)?.toIntOrNull() ?: 0
                 val h = parts.getOrNull(2)?.toIntOrNull() ?: 0
-                onEvent(RemoteInputEvent.MouseScroll(v, h, src))
+                onEvent(RemoteInputEvent.MouseScroll(v, h, src, isHighRes = false))
             }
             "K" -> {
                 val code = parts.getOrNull(1)?.toIntOrNull() ?: return
@@ -238,10 +262,21 @@ class EvdevGrabProvider(
             "HOTKEY_UNGRAB" -> {
                 DiagLogger.w(TAG, "Emergency hotkey Ctrl+Alt+Esc triggered -> grab released")
                 lastError = "已通过 Ctrl+Alt+Esc 紧急释放"
+                onHotkeyUngrab()
             }
             "DETACHED" -> {
-                DiagLogger.w(TAG, "Grabbed input device detached")
-                lastError = "独占的蓝牙设备已断开"
+                val path = parts.getOrNull(1) ?: ""
+                activePaths.remove(path)
+                DiagLogger.w(TAG, "Grabbed input device detached: $path (remaining=${activePaths.size})")
+                onDeviceDetached(path)
+                if (activePaths.isNotEmpty()) {
+                    onStatusChanged(
+                        true,
+                        "${backend.label} 蓝牙独占中 (${activePaths.size} 设备，已断开 ${path.substringAfterLast('/')})"
+                    )
+                } else {
+                    lastError = "独占的蓝牙设备已全部断开（切回手机后将自动重新独占）"
+                }
             }
             "RELEASED" -> DiagLogger.i(TAG, "EVIOCGRAB released cleanly")
             else -> {

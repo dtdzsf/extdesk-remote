@@ -14,6 +14,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
+import android.hardware.input.InputManager
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Handler
@@ -192,13 +193,26 @@ class SecondaryDisplayService : Service() {
         }
 
         fun stopInputGrab() {
-            instance?.inputCoordinator?.stopActiveGrab()
+            instance?.inputCoordinator?.stopActiveGrab(manual = true)
+            instance?.syncStates()
+        }
+
+        fun setAutoRegrabEnabled(enabled: Boolean) {
+            instance?.inputCoordinator?.setAutoRegrabEnabled(enabled)
+            instance?.syncStates()
+            if (enabled) instance?.refreshInputDevicesAsync()
+        }
+
+        fun clearRememberedDevices() {
+            instance?.inputCoordinator?.clearRememberedDevices()
             instance?.syncStates()
         }
     }
 
     private lateinit var displayManager: DisplayManager
+    private lateinit var inputManager: InputManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val debouncedInputScan = Runnable { refreshInputDevicesAsync() }
 
     private var externalWindowManager: WindowManager? = null
     private var mountedView: View? = null
@@ -208,6 +222,22 @@ class SecondaryDisplayService : Service() {
     private var inputCoordinator: ExclusiveInputCoordinator? = null
     private var streamManager: StreamSessionManager? = null
     private var streamStateCollectorThread: Thread? = null
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            DiagLogger.i(TAG, "InputDevice added (id=$deviceId) -> scheduling debounced Bluetooth/HID scan")
+            mainHandler.removeCallbacks(debouncedInputScan)
+            mainHandler.postDelayed(debouncedInputScan, 650L)
+        }
+
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            DiagLogger.i(TAG, "InputDevice removed (id=$deviceId) -> scheduling device list refresh")
+            mainHandler.removeCallbacks(debouncedInputScan)
+            mainHandler.postDelayed(debouncedInputScan, 500L)
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {}
+    }
 
     private val usbHotplugReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -249,6 +279,7 @@ class SecondaryDisplayService : Service() {
         super.onCreate()
         instance = this
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
         createNotificationChannel()
 
         streamManager = StreamSessionManager(this)
@@ -283,6 +314,7 @@ class SecondaryDisplayService : Service() {
         }, "StreamStateSync").apply { start() }
 
         displayManager.registerDisplayListener(displayListener, mainHandler)
+        inputManager.registerInputDeviceListener(inputDeviceListener, mainHandler)
         val usbFilter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -336,6 +368,11 @@ class SecondaryDisplayService : Service() {
         inputCoordinator = null
         streamStateCollectorThread?.interrupt()
         streamStateCollectorThread = null
+        try {
+            mainHandler.removeCallbacks(debouncedInputScan)
+            inputManager.unregisterInputDeviceListener(inputDeviceListener)
+        } catch (_: Throwable) {
+        }
         try {
             unregisterReceiver(usbHotplugReceiver)
         } catch (_: Throwable) {

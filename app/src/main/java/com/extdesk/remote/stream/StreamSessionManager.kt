@@ -291,11 +291,20 @@ class StreamSessionManager(private val context: Context) {
                 else conn.sendMouseButtonUp(mlBtn)
             }
             is RemoteInputEvent.MouseScroll -> {
-                if (event.vScroll != 0) {
-                    conn.sendMouseScroll(event.vScroll.coerceIn(-127, 127).toByte())
-                }
-                if (event.hScroll != 0) {
-                    conn.sendMouseHScroll(event.hScroll.coerceIn(-127, 127).toByte())
+                if (event.isHighRes) {
+                    if (event.vScroll != 0) {
+                        conn.sendMouseHighResScroll(event.vScroll.coerceIn(-32767, 32767).toShort())
+                    }
+                    if (event.hScroll != 0) {
+                        conn.sendMouseHighResHScroll(event.hScroll.coerceIn(-32767, 32767).toShort())
+                    }
+                } else {
+                    if (event.vScroll != 0) {
+                        conn.sendMouseScroll(event.vScroll.coerceIn(-127, 127).toByte())
+                    }
+                    if (event.hScroll != 0) {
+                        conn.sendMouseHScroll(event.hScroll.coerceIn(-127, 127).toByte())
+                    }
                 }
             }
             is RemoteInputEvent.KeyEvent -> {

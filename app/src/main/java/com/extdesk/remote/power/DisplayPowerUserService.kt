@@ -73,8 +73,14 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
         val src = File(srcPath)
         val dst = File("/data/local/tmp/extdesk_evdev_grabber")
         return try {
-            if (!dst.exists() || dst.length() != src.length()) {
-                src.inputStream().use { input -> dst.outputStream().use { out -> input.copyTo(out) } }
+            if (!dst.exists() || dst.length() != src.length() || src.lastModified() > dst.lastModified()) {
+                val tmp = File("/data/local/tmp/extdesk_evdev_grabber.tmp")
+                src.inputStream().use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
+                tmp.setReadable(true, false)
+                tmp.setExecutable(true, false)
+                if (!tmp.renameTo(dst)) {
+                    src.inputStream().use { input -> dst.outputStream().use { out -> input.copyTo(out) } }
+                }
             }
             dst.setReadable(true, false)
             dst.setExecutable(true, false)

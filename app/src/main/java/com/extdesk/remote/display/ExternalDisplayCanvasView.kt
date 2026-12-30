@@ -154,8 +154,10 @@ class ExternalDisplayCanvasView(
                 lastEventSummary = "[${event.source}] BTN=${event.button} ${if (event.pressed) "DOWN" else "UP"}"
             }
             is RemoteInputEvent.MouseScroll -> {
-                scrollAccumulator += event.vScroll
-                lastEventSummary = "[${event.source}] SCROLL v=${event.vScroll} (total=$scrollAccumulator)"
+                val deltaUnits = if (event.isHighRes) event.vScroll else event.vScroll * 120
+                scrollAccumulator += deltaUnits
+                val tag = if (event.isHighRes) "SCROLL(HiRes)" else "SCROLL"
+                lastEventSummary = "[${event.source}] $tag v=${event.vScroll} h=${event.hScroll} (total=${"%.2f".format(scrollAccumulator / 120f)})"
             }
             is RemoteInputEvent.KeyEvent -> {
                 val action = if (event.pressed) "DOWN" else "UP"
