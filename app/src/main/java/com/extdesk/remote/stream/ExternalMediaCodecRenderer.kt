@@ -119,7 +119,13 @@ class ExternalMediaCodecRenderer(
 
     override fun stop() {
         running.set(false)
-        outputThread?.interrupt()
+        outputThread?.let { t ->
+            t.interrupt()
+            try {
+                t.join(500L)
+            } catch (_: InterruptedException) {
+            }
+        }
         outputThread = null
         try {
             codec?.stop()
@@ -130,7 +136,13 @@ class ExternalMediaCodecRenderer(
 
     override fun cleanup() {
         running.set(false)
-        outputThread?.interrupt()
+        outputThread?.let { t ->
+            t.interrupt()
+            try {
+                t.join(500L)
+            } catch (_: InterruptedException) {
+            }
+        }
         outputThread = null
         try {
             codec?.release()
@@ -215,14 +227,20 @@ class ExternalMediaCodecRenderer(
     private fun drainOutputLoop(c: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         var frameCount = 0
+        var loggedFirstFrame = false
         var lastFpsTs = SystemClock.elapsedRealtime()
 
         while (running.get()) {
             try {
                 val outIndex = c.dequeueOutputBuffer(info, 25_000L)
                 if (outIndex >= 0) {
+                    if (!running.get()) break
                     // Render immediately to the external display Surface (lowest possible latency)
                     c.releaseOutputBuffer(outIndex, true)
+                    if (!loggedFirstFrame) {
+                        loggedFirstFrame = true
+                        DiagLogger.i(TAG, "First decoded video frame rendered to external Surface (${configuredWidth}x${configuredHeight})")
+                    }
                     frameCount++
 
                     val now = SystemClock.elapsedRealtime()

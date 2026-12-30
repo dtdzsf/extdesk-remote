@@ -477,7 +477,11 @@ class SecondaryDisplayService : Service() {
         }
 
         val surfaceView = SurfaceView(createDisplayContext(display)).apply {
-            setBackgroundColor(Color.BLACK)
+            // CRITICAL: Never set an opaque background on a SurfaceView!
+            // SurfaceView renders MediaCodec frames behind the view layer via a transparent
+            // punch-hole; an opaque Color.BLACK background completely covers the video surface.
+            background = null
+            setZOrderMediaOverlay(true)
             isFocusable = false
             isFocusableInTouchMode = false
         }
@@ -565,7 +569,7 @@ class SecondaryDisplayService : Service() {
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                         WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-                    PixelFormat.OPAQUE
+                    PixelFormat.TRANSLUCENT
                 )
                 wm.addView(view, params)
                 externalWindowManager = wm
