@@ -12,6 +12,15 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer
 import com.limelight.nvstream.jni.MoonBridge
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class DecoderStats(
+    val decodedFps: Int,
+    val actualBitrateMbps: Float,
+    val rttMs: Int,
+    val rttVarMs: Int,
+    val codecName: String
+)
 
 /**
  * Headless, zero-Activity-dependency hardware MediaCodec video decoder that renders
@@ -19,7 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class ExternalMediaCodecRenderer(
     private val surface: Surface,
-    private val onStatsUpdate: (fps: Int, codecName: String) -> Unit
+    private val onStatsUpdate: (DecoderStats) -> Unit
 ) : VideoDecoderRenderer() {
 
     companion object {
@@ -38,6 +47,7 @@ class ExternalMediaCodecRenderer(
     // Accumulate VPS/SPS/PPS parameter sets before submitting an IDR frame
     private val csdBuffer = ByteArrayOutputStream(1024)
     private var hasSubmittedFirstIdr = false
+    private val incomingBytesCounter = AtomicLong(0L)
 
     override fun getCapabilities(): Int {
         // Direct submit avoids extra frame buffering in moonlight-common-c for lowest latency
@@ -94,7 +104,7 @@ class ExternalMediaCodecRenderer(
             }
 
             codec = mediaCodec
-            onStatsUpdate(0, codecNameLabel)
+            onStatsUpdate(DecoderStats(0, 0f, 0, 0, codecNameLabel))
             0
         } catch (t: Throwable) {
             DiagLogger.e(TAG, "MediaCodec setup failed for $mime", t)
@@ -168,6 +178,7 @@ class ExternalMediaCodecRenderer(
     ): Int {
         val c = codec ?: return MoonBridge.DR_OK
         if (!running.get()) return MoonBridge.DR_OK
+        incomingBytesCounter.addAndGet(decodeUnitLength.toLong())
 
         // Buffer codec configuration NALUs (VPS/SPS/PPS) and submit together with the IDR slice
         if (decodeUnitType == MoonBridge.BUFFER_TYPE_VPS ||
@@ -244,8 +255,19 @@ class ExternalMediaCodecRenderer(
                     frameCount++
 
                     val now = SystemClock.elapsedRealtime()
-                    if (now - lastFpsTs >= 1000L) {
-                        onStatsUpdate(frameCount, codecNameLabel)
+                    val elapsedMs = now - lastFpsTs
+                    if (elapsedMs >= 1000L) {
+                        val bytes = incomingBytesCounter.getAndSet(0L)
+                        val mbps = ((bytes * 8.0) / (elapsedMs / 1000.0) / 1_000_000.0).toFloat()
+                        val fps = ((frameCount * 1000.0) / elapsedMs).toInt()
+                        val rttPacked = try {
+                            MoonBridge.getEstimatedRttInfo()
+                        } catch (_: Throwable) {
+                            0L
+                        }
+                        val rttMs = if (rttPacked > 0L) (rttPacked ushr 32).toInt() else 0
+                        val rttVarMs = if (rttPacked > 0L) (rttPacked and 0xFFFFFFFFL).toInt() else 0
+                        onStatsUpdate(DecoderStats(fps, mbps, rttMs, rttVarMs, codecNameLabel))
                         frameCount = 0
                         lastFpsTs = now
                     }

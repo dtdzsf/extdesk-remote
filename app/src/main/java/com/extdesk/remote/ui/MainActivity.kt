@@ -511,6 +511,7 @@ private fun HostsTab(
             Slider(
                 value = prefs.bitrateMbps.toFloat(),
                 onValueChange = { hostManager.updatePreferences(prefs.copy(bitrateMbps = it.roundToInt())) },
+                onValueChangeFinished = { SecondaryDisplayService.applyLiveBitrate(prefs.bitrateMbps) },
                 valueRange = 5f..100f
             )
 
@@ -627,6 +628,7 @@ private fun HostsTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ControlTab(hostManager: SunshineHostManager) {
     val context = LocalContext.current
@@ -634,7 +636,9 @@ private fun ControlTab(hostManager: SunshineHostManager) {
     val streamState by SecondaryDisplayService.streamState.collectAsState()
     val powerState by InternalDisplayPowerController.state.collectAsState()
     val inputState by SecondaryDisplayService.inputState.collectAsState()
+    val prefs by hostManager.preferences.collectAsState()
     var textToSend by remember { mutableStateOf("") }
+    var liveBitrateSlider by remember(prefs.bitrateMbps) { mutableStateOf(prefs.bitrateMbps.toFloat()) }
 
     Column(
         modifier = Modifier
@@ -666,8 +670,10 @@ private fun ControlTab(hostManager: SunshineHostManager) {
             )
             if (streamState.status != StreamStatus.IDLE) {
                 Spacer(Modifier.height(4.dp))
+                val actualMbps = "%.1f".format(streamState.actualBitrateMbps)
+                val rttStr = if (streamState.rttMs > 0) "${streamState.rttMs}ms (±${streamState.rttVarMs}ms)" else "--"
                 Text(
-                    text = "${streamState.stageMessage} | 解码: ${streamState.decodedFps} FPS | ${streamState.activeCodec}",
+                    text = "${streamState.stageMessage}\n实时解码: ${streamState.decodedFps}/${streamState.targetFps} FPS | 实时码率: $actualMbps / ${streamState.bitrateMbps} Mbps\nRTT 延迟: $rttStr | 解码器: ${streamState.activeCodec}",
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (streamState.status == StreamStatus.ERROR) Color(0xFFF87171) else Color(0xFF38BDF8)
@@ -678,6 +684,63 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                 fontSize = 12.sp,
                 color = if (inputState.active) Color(0xFF4ADE80) else Color(0xFF94A3B8)
             )
+            Spacer(Modifier.height(8.dp))
+
+            // Toggleable External Monitor Performance HUD
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("外接屏左上角性能浮层 (HUD)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("在大屏实时显示分辨率、FPS、实时码率与 RTT 延迟", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                }
+                Switch(
+                    checked = prefs.showPerformanceHud,
+                    onCheckedChange = { enabled ->
+                        hostManager.updatePreferences(prefs.copy(showPerformanceHud = enabled))
+                        SecondaryDisplayService.setHudVisible(enabled)
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            // Live Bitrate Adjustment (seamless /resume in ~0.5s)
+            val targetMbps = liveBitrateSlider.roundToInt()
+            Text(
+                text = "实时码率调节: $targetMbps Mbps (松手或点预设立即无缝生效)",
+                fontSize = 12.sp,
+                color = Color(0xFFCBD5E1)
+            )
+            Slider(
+                value = liveBitrateSlider,
+                onValueChange = { liveBitrateSlider = it },
+                onValueChangeFinished = {
+                    val mbps = liveBitrateSlider.roundToInt()
+                    hostManager.updatePreferences(prefs.copy(bitrateMbps = mbps))
+                    if (streamState.status == StreamStatus.STREAMING || streamState.status == StreamStatus.CONNECTING) {
+                        SecondaryDisplayService.applyLiveBitrate(mbps)
+                    }
+                },
+                valueRange = 5f..100f
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(10, 20, 35, 50, 80).forEach { preset ->
+                    FilterChip(
+                        selected = prefs.bitrateMbps == preset,
+                        onClick = {
+                            liveBitrateSlider = preset.toFloat()
+                            hostManager.updatePreferences(prefs.copy(bitrateMbps = preset))
+                            if (streamState.status == StreamStatus.STREAMING || streamState.status == StreamStatus.CONNECTING) {
+                                SecondaryDisplayService.applyLiveBitrate(preset)
+                            }
+                        },
+                        label = { Text("${preset}M", fontSize = 11.sp) }
+                    )
+                }
+            }
+
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (serviceState.overlayAttached || streamState.status != StreamStatus.IDLE) {

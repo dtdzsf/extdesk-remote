@@ -22,10 +22,12 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.view.Display
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.core.app.NotificationCompat
 import com.extdesk.remote.diag.DiagLogger
 import com.extdesk.remote.input.ExclusiveInputCoordinator
@@ -166,6 +168,14 @@ class SecondaryDisplayService : Service() {
             instance?.streamManager?.setMouseSensitivity(sens)
         }
 
+        fun setHudVisible(visible: Boolean) {
+            instance?.updateHudVisibility(visible)
+        }
+
+        fun applyLiveBitrate(newBitrateMbps: Int) {
+            instance?.reapplyStreamBitrate(newBitrateMbps)
+        }
+
         fun dispatchInputEvent(event: RemoteInputEvent) {
             val srv = instance ?: return
             srv.streamManager?.dispatchInput(event)
@@ -218,6 +228,24 @@ class SecondaryDisplayService : Service() {
     private var mountedView: View? = null
     private var fallbackPresentation: Presentation? = null
     private var diagCanvasView: ExternalDisplayCanvasView? = null
+    private var hudOverlayView: StreamHudOverlayView? = null
+
+    @Volatile
+    private var activeStreamRequest: PendingStreamRequest? = null
+
+    @Volatile
+    private var activeStreamSurface: Surface? = null
+
+    @Volatile
+    private var activeExternalInfo: ExternalDisplayInfo? = null
+
+    @Volatile
+    private var hudVisible: Boolean = true
+
+    @Volatile
+    private var bitrateSwitchingNote: String? = null
+
+    private val bitrateSwitchLock = Any()
 
     private var inputCoordinator: ExclusiveInputCoordinator? = null
     private var streamManager: StreamSessionManager? = null
@@ -295,13 +323,18 @@ class SecondaryDisplayService : Service() {
             }
         )
 
-        // Bridge StreamSessionManager StateFlow into companion StateFlow
+        // Bridge StreamSessionManager StateFlow into companion StateFlow + external HUD
         streamStateCollectorThread = Thread({
             var last: StreamSessionState? = null
             while (instance === this) {
                 val cur = streamManager?.state?.value
                 if (cur != null && cur != last) {
                     _streamState.value = cur
+                    if (cur.status == StreamStatus.STREAMING) {
+                        bitrateSwitchingNote = null
+                    }
+                    val inputLabel = inputCoordinator?.state?.value?.statusText ?: "未接管"
+                    hudOverlayView?.updateTelemetry(cur, inputLabel, bitrateSwitchingNote)
                     last = cur
                     mainHandler.post { updateNotification() }
                 }
@@ -476,19 +509,48 @@ class SecondaryDisplayService : Service() {
             return
         }
 
-        val surfaceView = SurfaceView(createDisplayContext(display)).apply {
-            // CRITICAL: Never set an opaque background on a SurfaceView!
-            // SurfaceView renders MediaCodec frames behind the view layer via a transparent
-            // punch-hole; an opaque Color.BLACK background completely covers the video surface.
+        val displayCtx = createDisplayContext(display)
+        val container = FrameLayout(displayCtx).apply {
             background = null
-            setZOrderMediaOverlay(true)
             isFocusable = false
             isFocusableInTouchMode = false
         }
 
+        val surfaceView = SurfaceView(displayCtx).apply {
+            // CRITICAL: Keep background null and default Z-order so decoded video renders
+            // cleanly through the transparent window while StreamHudOverlayView floats on top.
+            background = null
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+
+        val hudView = StreamHudOverlayView(displayCtx).apply {
+            visibility = if (req.prefs.showPerformanceHud) View.VISIBLE else View.GONE
+        }
+        hudVisible = req.prefs.showPerformanceHud
+        hudOverlayView = hudView
+        activeStreamRequest = req
+        activeExternalInfo = info
+
+        container.addView(
+            surfaceView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        container.addView(
+            hudView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             private var started = false
             override fun surfaceCreated(holder: SurfaceHolder) {
+                activeStreamSurface = holder.surface
                 if (started) return
                 started = true
                 DiagLogger.i(TAG, "External stream Surface created (${info.width}x${info.height}) -> starting Moonlight")
@@ -506,16 +568,18 @@ class SecondaryDisplayService : Service() {
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                activeStreamSurface = holder.surface
                 DiagLogger.i(TAG, "External stream Surface changed -> ${width}x${height}")
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                activeStreamSurface = null
                 DiagLogger.w(TAG, "External stream Surface destroyed -> stopping stream")
                 streamManager?.stopStream()
             }
         })
 
-        if (attachViewToExternalDisplay(display, surfaceView, req.prefs.windowStrategy)) {
+        if (attachViewToExternalDisplay(display, container, req.prefs.windowStrategy)) {
             _serviceState.value = _serviceState.value.copy(
                 overlayAttached = true,
                 contentMode = ExternalContentMode.REMOTE_STREAM,
@@ -523,6 +587,55 @@ class SecondaryDisplayService : Service() {
             )
             updateNotification()
         }
+    }
+
+    private fun updateHudVisibility(visible: Boolean) {
+        hudVisible = visible
+        mainHandler.post {
+            hudOverlayView?.visibility = if (visible) View.VISIBLE else View.GONE
+            if (visible) {
+                val inputLabel = inputCoordinator?.state?.value?.statusText ?: "未接管"
+                hudOverlayView?.updateTelemetry(_streamState.value, inputLabel, bitrateSwitchingNote)
+            }
+        }
+    }
+
+    private fun reapplyStreamBitrate(newBitrateMbps: Int) {
+        val req = activeStreamRequest ?: return
+        val surface = activeStreamSurface ?: return
+        val info = activeExternalInfo ?: return
+        if (!surface.isValid) return
+        if (req.prefs.bitrateMbps == newBitrateMbps && _streamState.value.status == StreamStatus.STREAMING) return
+
+        val updatedReq = req.copy(prefs = req.prefs.copy(bitrateMbps = newBitrateMbps))
+        activeStreamRequest = updatedReq
+        bitrateSwitchingNote = "正在无缝应用新码率: $newBitrateMbps Mbps..."
+        hudOverlayView?.updateTelemetry(
+            _streamState.value,
+            inputCoordinator?.state?.value?.statusText ?: "未接管",
+            bitrateSwitchingNote
+        )
+
+        DiagLogger.i(TAG, "Live bitrate change requested -> $newBitrateMbps Mbps (in-place /resume)")
+        Thread({
+            synchronized(bitrateSwitchLock) {
+                val latest = activeStreamRequest ?: return@synchronized
+                val surf = activeStreamSurface ?: return@synchronized
+                if (!surf.isValid) return@synchronized
+                streamManager?.stopStream(synchronous = true)
+                streamManager?.startStream(
+                    host = latest.host,
+                    app = latest.app,
+                    surface = surf,
+                    externalWidth = info.width,
+                    externalHeight = info.height,
+                    externalRefreshRate = info.refreshRate,
+                    prefs = latest.prefs,
+                    uniqueId = latest.uniqueId,
+                    cryptoProvider = latest.cryptoProvider
+                )
+            }
+        }, "ExtDeskLiveBitrate").start()
     }
 
     private fun attachViewToExternalDisplay(
@@ -591,6 +704,10 @@ class SecondaryDisplayService : Service() {
         if (mountedView != null || fallbackPresentation != null) {
             DiagLogger.i(TAG, "Detaching external display content (reason=$reason)")
         }
+        activeStreamRequest = null
+        activeStreamSurface = null
+        hudOverlayView = null
+        bitrateSwitchingNote = null
         streamManager?.stopStream()
         diagCanvasView?.stopRendering()
         diagCanvasView = null

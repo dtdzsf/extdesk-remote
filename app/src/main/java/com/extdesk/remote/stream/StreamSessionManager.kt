@@ -37,7 +37,10 @@ data class StreamSessionState(
     val streamHeight: Int = 0,
     val targetFps: Int = 60,
     val bitrateMbps: Int = 25,
+    val actualBitrateMbps: Float = 0f,
     val decodedFps: Int = 0,
+    val rttMs: Int = 0,
+    val rttVarMs: Int = 0,
     val activeCodec: String = "",
     val connectionPoor: Boolean = false
 )
@@ -139,8 +142,14 @@ class StreamSessionManager(private val context: Context) {
             .setColorRange(MoonBridge.COLOR_RANGE_LIMITED)
             .build()
 
-        val videoRenderer = ExternalMediaCodecRenderer(surface) { decodedFps, codecName ->
-            _state.value = _state.value.copy(decodedFps = decodedFps, activeCodec = codecName)
+        val videoRenderer = ExternalMediaCodecRenderer(surface) { stats ->
+            _state.value = _state.value.copy(
+                decodedFps = stats.decodedFps,
+                actualBitrateMbps = stats.actualBitrateMbps,
+                rttMs = stats.rttMs,
+                rttVarMs = stats.rttVarMs,
+                activeCodec = stats.codecName
+            )
         }
         val audioRenderer: AudioRenderer = if (prefs.playAudioOnPhone) {
             AndroidAudioRenderer(context.applicationContext, false)
@@ -239,18 +248,23 @@ class StreamSessionManager(private val context: Context) {
         })
     }
 
-    fun stopStream() {
+    fun stopStream(synchronous: Boolean = false) {
         val conn = connection
         connection = null
         if (conn != null) {
-            DiagLogger.i(TAG, "Stopping active Moonlight stream...")
-            Thread({
+            DiagLogger.i(TAG, "Stopping active Moonlight stream (sync=$synchronous)...")
+            val stopper = Runnable {
                 try {
                     conn.stop()
                 } catch (t: Throwable) {
                     DiagLogger.w(TAG, "conn.stop error: ${t.message}")
                 }
-            }, "ExtDeskStopStream").start()
+            }
+            if (synchronous) {
+                stopper.run()
+            } else {
+                Thread(stopper, "ExtDeskStopStream").start()
+            }
         }
         activeModifierMask = 0
         _state.value = StreamSessionState(
