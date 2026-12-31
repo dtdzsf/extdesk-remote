@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -1251,6 +1252,7 @@ private fun DiagnosticsTab(
     onRequestOverlayPermission: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val serviceState by SecondaryDisplayService.serviceState.collectAsState()
     val inputState by SecondaryDisplayService.inputState.collectAsState()
     val powerState by InternalDisplayPowerController.state.collectAsState()
@@ -1258,6 +1260,47 @@ private fun DiagnosticsTab(
     val logs by DiagLogger.logs.collectAsState()
     val oemProfile = remember { OemCompatibilityProfile.detect() }
     val hasOverlayPerm = Settings.canDrawOverlays(context)
+
+    var logiProbeRunning by remember { mutableStateOf(false) }
+    var logiProbeOutput by remember { mutableStateOf("") }
+    var pendingLogiTargetHost by remember { mutableStateOf<Int?>(null) }
+
+    fun launchLogiProbe(targetHostIndex: Int) {
+        if (logiProbeRunning) return
+        logiProbeRunning = true
+        logiProbeOutput = if (targetHostIndex in 0..2) {
+            "正在探测并尝试切换到通道 ${targetHostIndex + 1}（App GATT + Shizuku 特权 GATT）..."
+        } else {
+            "正在只读探测 MX Master 3S BLE HID++ 通道（App GATT + Shizuku 特权 GATT + hidraw）..."
+        }
+        scope.launch {
+            val out = InternalDisplayPowerController.probeOrSwitchLogitechMouse(context, targetHostIndex)
+            logiProbeOutput = out
+            logiProbeRunning = false
+        }
+    }
+
+    val btConnectPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        DiagLogger.i("LogiHidpp", "BLUETOOTH_CONNECT permission granted=$granted")
+        val target = pendingLogiTargetHost
+        pendingLogiTargetHost = null
+        if (target != null) {
+            launchLogiProbe(target)
+        }
+    }
+
+    fun triggerLogiAction(targetHostIndex: Int) {
+        val needsBtPerm = Build.VERSION.SDK_INT >= 31 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        if (needsBtPerm) {
+            pendingLogiTargetHost = targetHostIndex
+            btConnectPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            launchLogiProbe(targetHostIndex)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1311,6 +1354,58 @@ private fun DiagnosticsTab(
             oemProfile.recommendations.forEach { tip ->
                 Text("• $tip", fontSize = 12.sp, color = Color(0xFFCBD5E1))
                 Spacer(Modifier.height(4.dp))
+            }
+        }
+
+        // Logitech MX Master 3S BLE HID++ Easy-Switch Feasibility Probe
+        SectionCard(title = "罗技 MX Master 3S Easy-Switch 探测与试切 (实验)") {
+            Text(
+                "连接鼠标蓝牙后点「探测 HID++ 通道」：同时检测 App 直连罗技私有 GATT、Shizuku 特权 GATT (0x1812) 与 /dev/hidraw，验证不 Root 能否下发 0x1814 切通道指令。",
+                fontSize = 12.sp,
+                color = Color(0xFF94A3B8)
+            )
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = { triggerLogiAction(-1) },
+                    enabled = !logiProbeRunning
+                ) { Text(if (logiProbeRunning) "探测中..." else "探测 HID++ 通道（只读）") }
+
+                OutlinedButton(
+                    onClick = { triggerLogiAction(0) },
+                    enabled = !logiProbeRunning
+                ) { Text("试切通道 1") }
+
+                OutlinedButton(
+                    onClick = { triggerLogiAction(1) },
+                    enabled = !logiProbeRunning
+                ) { Text("试切通道 2") }
+
+                OutlinedButton(
+                    onClick = { triggerLogiAction(2) },
+                    enabled = !logiProbeRunning
+                ) { Text("试切通道 3") }
+            }
+            if (logiProbeOutput.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF020617), RoundedCornerShape(8.dp))
+                        .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = logiProbeOutput,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF38BDF8)
+                    )
+                }
             }
         }
 

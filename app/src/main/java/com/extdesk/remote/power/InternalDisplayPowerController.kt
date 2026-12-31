@@ -10,10 +10,13 @@ import android.os.IBinder
 import android.os.Looper
 import com.extdesk.remote.BuildConfig
 import com.extdesk.remote.diag.DiagLogger
+import com.extdesk.remote.input.LogitechHidppBleClient
 import com.extdesk.remote.ui.OledBlackoutActivity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 data class PowerControlState(
@@ -229,6 +232,57 @@ object InternalDisplayPowerController {
             putExtra(OledBlackoutActivity.EXTRA_POINTER_CAPTURE, enablePointerCapture)
         }
         context.startActivity(intent)
+    }
+
+    /**
+     * Runs the MX Master 3S HID++ 2.0 BLE probe / Easy-Switch test across:
+     * - Path B: Standard App BLE GATT (Logitech vendor service 00010000-... without Shizuku)
+     * - Path A + C: Shizuku (com.android.shell) /dev/hidraw* check + privileged BLE GATT (0x1812 / 0x2A4D)
+     *
+     * @param targetHostIndex -1 for read-only probe, or 0..2 for Easy-Switch Channel 1..3.
+     */
+    suspend fun probeOrSwitchLogitechMouse(
+        context: Context,
+        targetHostIndex: Int = -1
+    ): String = withContext(Dispatchers.IO) {
+        val actionLabel = if (targetHostIndex in 0..2) "试切通道 ${targetHostIndex + 1}" else "只读探测"
+        DiagLogger.i("LogiHidpp", "=== Starting MX Master 3S HID++ BLE test ($actionLabel) ===")
+
+        val report = StringBuilder()
+
+        // Path B: Standard App-process BLE GATT
+        val appResult = try {
+            LogitechHidppBleClient.probeAndSwitch(
+                context = context.applicationContext,
+                modeLabel = "App-GATT",
+                targetHostIndex = targetHostIndex
+            )
+        } catch (t: Throwable) {
+            "[App-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
+        }
+        report.appendLine(appResult)
+        appResult.lines().forEach { if (it.isNotBlank()) DiagLogger.i("LogiHidpp", it) }
+
+        val alreadySwitched = targetHostIndex in 0..2 && appResult.contains("SWITCH_SENT")
+
+        // Path A + C: Shizuku UserService (com.android.shell with BLUETOOTH_PRIVILEGED)
+        if (!alreadySwitched) {
+            val srv = powerService
+            val shizukuResult = if (srv == null) {
+                "[Shizuku-GATT] SKIP: Shizuku UserService not bound"
+            } else {
+                try {
+                    srv.probeLogitechBleHidpp(targetHostIndex) ?: "[Shizuku-GATT] ERR: null reply"
+                } catch (t: Throwable) {
+                    "[Shizuku-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
+                }
+            }
+            report.appendLine(shizukuResult)
+            shizukuResult.lines().forEach { if (it.isNotBlank()) DiagLogger.i("LogiHidpp", it) }
+        }
+
+        DiagLogger.i("LogiHidpp", "=== MX Master 3S HID++ BLE test finished ===")
+        report.toString().trim()
     }
 
     private fun cancelWatchdog() {

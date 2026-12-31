@@ -1,10 +1,12 @@
 package com.extdesk.remote.power
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.extdesk.remote.input.LogitechHidppBleClient
 import java.io.File
 import java.lang.reflect.Method
 
@@ -155,6 +157,80 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
         try {
             p.destroy()
         } catch (_: Throwable) {
+        }
+    }
+
+    override fun probeLogitechBleHidpp(targetHostIndex: Int): String {
+        val sb = StringBuilder()
+        // Path A check: /dev/hidraw* visibility & permissions under shell UID
+        sb.appendLine(probeHidrawNodes())
+
+        // Path C check: Shizuku (com.android.shell) BLE GATT with BLUETOOTH_PRIVILEGED
+        val ctx = obtainShellContext()
+        if (ctx == null) {
+            sb.appendLine("[Shizuku-GATT] ERR: Failed to obtain com.android.shell Context via ActivityThread")
+        } else {
+            sb.appendLine(
+                LogitechHidppBleClient.probeAndSwitch(
+                    context = ctx,
+                    modeLabel = "Shizuku-GATT",
+                    targetHostIndex = targetHostIndex
+                )
+            )
+        }
+        return sb.toString().trim()
+    }
+
+    private fun probeHidrawNodes(): String {
+        return try {
+            val hidraws = File("/dev").listFiles { f -> f.name.startsWith("hidraw") }.orEmpty().sortedBy { it.name }
+            if (hidraws.isEmpty()) {
+                "[Shizuku-hidraw] No /dev/hidraw* nodes found"
+            } else {
+                val summary = hidraws.joinToString("; ") { f ->
+                    val r = f.canRead()
+                    val w = f.canWrite()
+                    val openResult = try {
+                        java.io.RandomAccessFile(f, "rw").use { "open(rw)=OK" }
+                    } catch (t: Throwable) {
+                        "open(rw)=${t.javaClass.simpleName}:${t.message}"
+                    }
+                    "${f.absolutePath}(r=$r,w=$w,$openResult)"
+                }
+                "[Shizuku-hidraw] Found ${hidraws.size}: $summary"
+            }
+        } catch (t: Throwable) {
+            "[Shizuku-hidraw] ERR: ${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    private fun obtainShellContext(): Context? {
+        return try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val currentMethod = atClass.getMethod("currentActivityThread")
+            var at = currentMethod.invoke(null)
+            if (at == null) {
+                val systemMain = atClass.getMethod("systemMain")
+                at = systemMain.invoke(null)
+            }
+            val getSystemContext = atClass.getMethod("getSystemContext")
+            val sysCtx = getSystemContext.invoke(at) as? Context ?: return null
+            try {
+                sysCtx.createPackageContext(
+                    "com.android.shell",
+                    Context.CONTEXT_INCLUDE_CODE or Context.CONTEXT_IGNORE_SECURITY
+                )
+            } catch (_: Throwable) {
+                try {
+                    sysCtx.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
+                } catch (_: Throwable) {
+                    sysCtx
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "obtainShellContext failed: ${t.message}")
+            null
         }
     }
 

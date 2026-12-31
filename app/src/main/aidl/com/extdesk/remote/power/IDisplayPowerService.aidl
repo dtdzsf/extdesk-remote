@@ -25,6 +25,13 @@ interface IDisplayPowerService {
     /** Stops the active grab and releases EVIOCGRAB. */
     void stopInputGrab() = 5;
 
+    /**
+     * Probes /dev/hidraw* and Logitech BLE HID++ 2.0 GATT (including privileged 0x1812)
+     * under the Shizuku (com.android.shell) identity.
+     * @param targetHostIndex -1 for read-only probe, or 0..2 to trigger Easy-Switch Ch1..Ch3.
+     */
+    String probeLogitechBleHidpp(int targetHostIndex) = 6;
+
     /** Destroys the UserService cleanly (Shizuku reserved transaction code). */
     void destroy() = 16777114;
 }
