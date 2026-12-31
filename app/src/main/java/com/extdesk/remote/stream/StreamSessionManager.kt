@@ -1,6 +1,7 @@
 package com.extdesk.remote.stream
 
 import android.content.Context
+import android.os.SystemClock
 import android.view.Surface
 import com.extdesk.remote.diag.DiagLogger
 import com.extdesk.remote.input.KeycodeMapper
@@ -39,9 +40,12 @@ data class StreamSessionState(
     val bitrateMbps: Int = 25,
     val actualBitrateMbps: Float = 0f,
     val decodedFps: Int = 0,
+    val decodeTimeMs: Float = 0f,
     val rttMs: Int = 0,
     val rttVarMs: Int = 0,
     val activeCodec: String = "",
+    val sessionBytes: Long = 0L,
+    val sessionDurationSec: Long = 0L,
     val connectionPoor: Boolean = false
 )
 
@@ -63,8 +67,13 @@ class StreamSessionManager(private val context: Context) {
         private const val TAG = "StreamSession"
     }
 
+    val trafficRepo = TrafficStatsRepository(context.applicationContext)
+
     private val _state = MutableStateFlow(StreamSessionState())
     val state: StateFlow<StreamSessionState> = _state.asStateFlow()
+
+    private val _trafficSummary = MutableStateFlow(trafficRepo.loadSummary())
+    val trafficSummary: StateFlow<TrafficSummary> = _trafficSummary.asStateFlow()
 
     @Volatile
     private var connection: NvConnection? = null
@@ -75,6 +84,28 @@ class StreamSessionManager(private val context: Context) {
     // Track active Windows modifier flags for USB/Root raw keyboard streams
     @Volatile
     private var activeModifierMask: Int = 0
+
+    // Traffic & session duration baseline (preserved across seamless live-bitrate /resume refreshes!)
+    @Volatile
+    private var sessionStartElapsedMs: Long = 0L
+
+    @Volatile
+    private var sessionStartUidBytes: Long = -1L
+
+    @Volatile
+    private var carriedVideoBytes: Long = 0L
+
+    @Volatile
+    private var activeSessionHostName: String = ""
+
+    @Volatile
+    private var activeSessionAppName: String = ""
+
+    fun resetTrafficTotals() {
+        trafficRepo.resetTotals()
+        val cur = _state.value
+        _trafficSummary.value = trafficRepo.loadSummary(cur.sessionBytes, cur.sessionDurationSec)
+    }
 
     fun setMouseSensitivity(sens: Float) {
         mouseSensitivity = sens.coerceIn(0.3f, 3.0f)
@@ -89,9 +120,23 @@ class StreamSessionManager(private val context: Context) {
         externalRefreshRate: Float,
         prefs: StreamPreferences,
         uniqueId: String,
-        cryptoProvider: AndroidCryptoProvider
+        cryptoProvider: AndroidCryptoProvider,
+        preserveSessionTraffic: Boolean = false
     ) {
-        stopStream()
+        if (!preserveSessionTraffic) {
+            stopStream(synchronous = false, commitTraffic = true)
+            sessionStartElapsedMs = SystemClock.elapsedRealtime()
+            sessionStartUidBytes = TrafficStatsRepository.currentUidTotalBytes()
+            carriedVideoBytes = 0L
+            activeSessionHostName = host.name
+            activeSessionAppName = app.appName
+        } else {
+            carriedVideoBytes = _state.value.sessionBytes
+            if (sessionStartElapsedMs == 0L) {
+                sessionStartElapsedMs = SystemClock.elapsedRealtime()
+                sessionStartUidBytes = TrafficStatsRepository.currentUidTotalBytes()
+            }
+        }
         mouseSensitivity = prefs.mouseSensitivity
         activeModifierMask = 0
 
@@ -143,13 +188,29 @@ class StreamSessionManager(private val context: Context) {
             .build()
 
         val videoRenderer = ExternalMediaCodecRenderer(surface) { stats ->
+            val durationSec = if (sessionStartElapsedMs > 0L) {
+                ((SystemClock.elapsedRealtime() - sessionStartElapsedMs) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val uidNow = TrafficStatsRepository.currentUidTotalBytes()
+            val sessionBytes = if (sessionStartUidBytes >= 0L && uidNow >= sessionStartUidBytes) {
+                uidNow - sessionStartUidBytes
+            } else {
+                carriedVideoBytes + stats.totalVideoBytes
+            }
+
             _state.value = _state.value.copy(
                 decodedFps = stats.decodedFps,
                 actualBitrateMbps = stats.actualBitrateMbps,
+                decodeTimeMs = stats.decodeTimeMs,
                 rttMs = stats.rttMs,
                 rttVarMs = stats.rttVarMs,
-                activeCodec = stats.codecName
+                activeCodec = stats.codecName,
+                sessionBytes = sessionBytes,
+                sessionDurationSec = durationSec
             )
+            _trafficSummary.value = trafficRepo.loadSummary(sessionBytes, durationSec)
         }
         val audioRenderer: AudioRenderer = if (prefs.playAudioOnPhone) {
             AndroidAudioRenderer(context.applicationContext, false)
@@ -248,7 +309,26 @@ class StreamSessionManager(private val context: Context) {
         })
     }
 
-    fun stopStream(synchronous: Boolean = false) {
+    fun stopStream(synchronous: Boolean = false, commitTraffic: Boolean = true) {
+        if (commitTraffic && sessionStartElapsedMs > 0L) {
+            val durSec = ((SystemClock.elapsedRealtime() - sessionStartElapsedMs) / 1000L).coerceAtLeast(0L)
+            val uidNow = TrafficStatsRepository.currentUidTotalBytes()
+            val finalBytes = if (sessionStartUidBytes >= 0L && uidNow >= sessionStartUidBytes) {
+                uidNow - sessionStartUidBytes
+            } else {
+                _state.value.sessionBytes
+            }
+            trafficRepo.commitSession(activeSessionHostName, activeSessionAppName, durSec, finalBytes)
+            DiagLogger.i(
+                TAG,
+                "Session traffic recorded: ${TrafficStatsRepository.formatBytes(finalBytes)} in ${TrafficStatsRepository.formatDuration(durSec)}"
+            )
+            sessionStartElapsedMs = 0L
+            sessionStartUidBytes = -1L
+            carriedVideoBytes = 0L
+            _trafficSummary.value = trafficRepo.loadSummary(0L, 0L)
+        }
+
         val conn = connection
         connection = null
         if (conn != null) {

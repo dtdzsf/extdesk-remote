@@ -41,6 +41,7 @@ import com.extdesk.remote.stream.StreamPreferences
 import com.extdesk.remote.stream.StreamSessionManager
 import com.extdesk.remote.stream.StreamSessionState
 import com.extdesk.remote.stream.StreamStatus
+import com.extdesk.remote.stream.TrafficSummary
 import com.extdesk.remote.ui.MainActivity
 import com.limelight.binding.crypto.AndroidCryptoProvider
 import com.limelight.nvstream.http.ComputerDetails
@@ -114,6 +115,9 @@ class SecondaryDisplayService : Service() {
         private val _streamState = MutableStateFlow(StreamSessionState())
         val streamState: StateFlow<StreamSessionState> = _streamState.asStateFlow()
 
+        private val _trafficSummary = MutableStateFlow(TrafficSummary())
+        val trafficSummary: StateFlow<TrafficSummary> = _trafficSummary.asStateFlow()
+
         @Volatile
         private var instance: SecondaryDisplayService? = null
 
@@ -181,6 +185,11 @@ class SecondaryDisplayService : Service() {
 
         fun applyLiveBitrate(newBitrateMbps: Int) {
             instance?.reapplyStreamBitrate(newBitrateMbps)
+        }
+
+        fun resetTrafficStats() {
+            instance?.streamManager?.resetTrafficTotals()
+            instance?.syncStates()
         }
 
         fun dispatchInputEvent(event: RemoteInputEvent) {
@@ -318,6 +327,7 @@ class SecondaryDisplayService : Service() {
         createNotificationChannel()
 
         streamManager = StreamSessionManager(this)
+        _trafficSummary.value = streamManager!!.trafficSummary.value
         inputCoordinator = ExclusiveInputCoordinator(
             context = this,
             onEvent = { event ->
@@ -333,8 +343,14 @@ class SecondaryDisplayService : Service() {
         // Bridge StreamSessionManager StateFlow into companion StateFlow + external HUD
         streamStateCollectorThread = Thread({
             var last: StreamSessionState? = null
+            var lastTraffic: TrafficSummary? = null
             while (instance === this) {
                 val cur = streamManager?.state?.value
+                val curTraffic = streamManager?.trafficSummary?.value
+                if (curTraffic != null && curTraffic != lastTraffic) {
+                    _trafficSummary.value = curTraffic
+                    lastTraffic = curTraffic
+                }
                 if (cur != null && cur != last) {
                     _streamState.value = cur
                     if (cur.status == StreamStatus.STREAMING) {
@@ -440,7 +456,10 @@ class SecondaryDisplayService : Service() {
 
     private fun syncStates() {
         inputCoordinator?.let { _inputState.value = it.state.value }
-        streamManager?.let { _streamState.value = it.state.value }
+        streamManager?.let {
+            _streamState.value = it.state.value
+            _trafficSummary.value = it.trafficSummary.value
+        }
     }
 
     private fun findExternalDisplay(): Display? {
@@ -633,7 +652,7 @@ class SecondaryDisplayService : Service() {
                 val latest = activeStreamRequest ?: return@synchronized
                 val surf = activeStreamSurface ?: return@synchronized
                 if (!surf.isValid) return@synchronized
-                streamManager?.stopStream(synchronous = true)
+                streamManager?.stopStream(synchronous = true, commitTraffic = false)
                 streamManager?.startStream(
                     host = latest.host,
                     app = latest.app,
@@ -643,7 +662,8 @@ class SecondaryDisplayService : Service() {
                     externalRefreshRate = info.refreshRate,
                     prefs = latest.prefs,
                     uniqueId = latest.uniqueId,
-                    cryptoProvider = latest.cryptoProvider
+                    cryptoProvider = latest.cryptoProvider,
+                    preserveSessionTraffic = true
                 )
             }
         }, "ExtDeskLiveBitrate").start()

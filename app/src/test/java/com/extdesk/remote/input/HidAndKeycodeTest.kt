@@ -112,4 +112,19 @@ class HidAndKeycodeTest {
         val matched = ExclusiveInputCoordinator.matchRememberedPaths(scanned, remembered)
         assertEquals(listOf("/dev/input/event19", "/dev/input/event21"), matched)
     }
+
+    @Test
+    fun verifyTrafficStatsFormattingAndHourlyEstimate() {
+        assertEquals("512 B", com.extdesk.remote.stream.TrafficStatsRepository.formatBytes(512L))
+        assertEquals("12.50 MB", com.extdesk.remote.stream.TrafficStatsRepository.formatBytes((12.5 * 1024 * 1024).toLong()))
+        assertEquals("1.50 GB", com.extdesk.remote.stream.TrafficStatsRepository.formatBytes((1.5 * 1024 * 1024 * 1024).toLong()))
+        assertEquals("05:09", com.extdesk.remote.stream.TrafficStatsRepository.formatDuration(309L))
+        assertEquals("01:02:03", com.extdesk.remote.stream.TrafficStatsRepository.formatDuration(3723L))
+
+        val summary = com.extdesk.remote.stream.TrafficSummary(
+            sessionBytes = 512L * 1024 * 1024, // 0.5 GB in 30 minutes
+            sessionDurationSec = 1800L
+        )
+        assertEquals(1.0f, summary.estimatedGbPerHour(), 0.01f)
+    }
 }

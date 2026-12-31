@@ -84,6 +84,7 @@ import com.extdesk.remote.stream.ResolutionPreset
 import com.extdesk.remote.stream.SavedHost
 import com.extdesk.remote.stream.StreamStatus
 import com.extdesk.remote.stream.SunshineHostManager
+import com.extdesk.remote.stream.TrafficStatsRepository
 import com.extdesk.remote.stream.VideoCodecPref
 import com.limelight.nvstream.http.NvApp
 import kotlinx.coroutines.launch
@@ -648,6 +649,7 @@ private fun ControlTab(hostManager: SunshineHostManager) {
     val context = LocalContext.current
     val serviceState by SecondaryDisplayService.serviceState.collectAsState()
     val streamState by SecondaryDisplayService.streamState.collectAsState()
+    val trafficSummary by SecondaryDisplayService.trafficSummary.collectAsState()
     val powerState by InternalDisplayPowerController.state.collectAsState()
     val inputState by SecondaryDisplayService.inputState.collectAsState()
     val prefs by hostManager.preferences.collectAsState()
@@ -686,8 +688,11 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                 Spacer(Modifier.height(4.dp))
                 val actualMbps = "%.1f".format(streamState.actualBitrateMbps)
                 val rttStr = if (streamState.rttMs > 0) "${streamState.rttMs}ms (±${streamState.rttVarMs}ms)" else "--"
+                val decStr = if (streamState.decodeTimeMs > 0.05f) "%.1fms".format(streamState.decodeTimeMs) else "--"
+                val sessTraffic = TrafficStatsRepository.formatBytes(streamState.sessionBytes)
+                val sessDur = TrafficStatsRepository.formatDuration(streamState.sessionDurationSec)
                 Text(
-                    text = "${streamState.stageMessage}\n实时解码: ${streamState.decodedFps}/${streamState.targetFps} FPS | 实时码率: $actualMbps / ${streamState.bitrateMbps} Mbps\nRTT 延迟: $rttStr | 解码器: ${streamState.activeCodec}",
+                    text = "${streamState.stageMessage}\n帧率: ${streamState.decodedFps}/${streamState.targetFps} FPS | 码率: $actualMbps / ${streamState.bitrateMbps} Mbps\n延迟: $rttStr | 解码: $decStr | 本次流量: $sessTraffic ($sessDur)",
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (streamState.status == StreamStatus.ERROR) Color(0xFFF87171) else Color(0xFF38BDF8)
@@ -707,8 +712,8 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("外接屏左上角性能浮层 (HUD)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text("在大屏实时显示分辨率、FPS、实时码率与 RTT 延迟", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                    Text("外接屏右上角性能浮层 (HUD)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("精致小字显示帧率、实时码率、延迟、解码耗时与本次流量", fontSize = 11.sp, color = Color(0xFF94A3B8))
                 }
                 Switch(
                     checked = prefs.showPerformanceHud,
@@ -778,6 +783,86 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                 OutlinedButton(onClick = { SecondaryDisplayService.ensureStarted(context) }) {
                     Text("重新扫描显示器")
                 }
+            }
+        }
+
+        // Remote Traffic Statistics Card (Session / Today / Month / History)
+        SectionCard(title = "远程流量统计") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TrafficMetricTile(
+                    modifier = Modifier.weight(1f),
+                    label = "本次会话",
+                    value = TrafficStatsRepository.formatBytes(trafficSummary.sessionBytes),
+                    sub = if (trafficSummary.sessionDurationSec > 0L) {
+                        val gbh = trafficSummary.estimatedGbPerHour()
+                        if (gbh > 0.05f) "约 %.1f GB/h".format(gbh)
+                        else TrafficStatsRepository.formatDuration(trafficSummary.sessionDurationSec)
+                    } else "未串流",
+                    accent = Color(0xFF38BDF8)
+                )
+                TrafficMetricTile(
+                    modifier = Modifier.weight(1f),
+                    label = "今日累计",
+                    value = TrafficStatsRepository.formatBytes(trafficSummary.todayBytes),
+                    sub = "自动跨天清零",
+                    accent = Color(0xFF4ADE80)
+                )
+                TrafficMetricTile(
+                    modifier = Modifier.weight(1f),
+                    label = "本月累计",
+                    value = TrafficStatsRepository.formatBytes(trafficSummary.monthBytes),
+                    sub = "含音视频+控制",
+                    accent = Color(0xFFC084FC)
+                )
+            }
+
+            if (trafficSummary.recentSessions.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("最近远程记录", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    TextButton(onClick = { SecondaryDisplayService.resetTrafficStats() }) {
+                        Text("清零累计", fontSize = 11.sp, color = Color(0xFFF87171))
+                    }
+                }
+                trafficSummary.recentSessions.take(5).forEach { rec ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${rec.timestampLabel} · ${rec.appName} (${TrafficStatsRepository.formatDuration(rec.durationSec)})",
+                            fontSize = 11.sp,
+                            color = Color(0xFFCBD5E1),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = TrafficStatsRepository.formatBytes(rec.totalBytes),
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF38BDF8)
+                        )
+                    }
+                }
+            } else {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "每次结束远程会话后自动记录消耗流量与时长（统计基于系统 UID 真实收发字节，含视频/音频/键鼠）。",
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8)
+                )
             }
         }
 
@@ -1287,6 +1372,33 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
         )
         Spacer(Modifier.height(10.dp))
         content()
+    }
+}
+
+@Composable
+private fun TrafficMetricTile(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String,
+    sub: String,
+    accent: Color
+) {
+    Column(
+        modifier = modifier
+            .background(Color(0xFF0F172A), RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
+            .padding(10.dp)
+    ) {
+        Text(label, fontSize = 11.sp, color = Color(0xFF94A3B8))
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = value,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            color = accent
+        )
+        Text(sub, fontSize = 10.sp, color = Color(0xFF64748B))
     }
 }
 

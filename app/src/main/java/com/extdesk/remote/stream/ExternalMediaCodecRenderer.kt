@@ -17,8 +17,10 @@ import java.util.concurrent.atomic.AtomicLong
 data class DecoderStats(
     val decodedFps: Int,
     val actualBitrateMbps: Float,
+    val decodeTimeMs: Float,
     val rttMs: Int,
     val rttVarMs: Int,
+    val totalVideoBytes: Long,
     val codecName: String
 )
 
@@ -48,6 +50,7 @@ class ExternalMediaCodecRenderer(
     private val csdBuffer = ByteArrayOutputStream(1024)
     private var hasSubmittedFirstIdr = false
     private val incomingBytesCounter = AtomicLong(0L)
+    private val totalVideoBytesCounter = AtomicLong(0L)
 
     override fun getCapabilities(): Int {
         // Direct submit avoids extra frame buffering in moonlight-common-c for lowest latency
@@ -104,7 +107,9 @@ class ExternalMediaCodecRenderer(
             }
 
             codec = mediaCodec
-            onStatsUpdate(DecoderStats(0, 0f, 0, 0, codecNameLabel))
+            totalVideoBytesCounter.set(0L)
+            incomingBytesCounter.set(0L)
+            onStatsUpdate(DecoderStats(0, 0f, 0f, 0, 0, 0L, codecNameLabel))
             0
         } catch (t: Throwable) {
             DiagLogger.e(TAG, "MediaCodec setup failed for $mime", t)
@@ -179,6 +184,7 @@ class ExternalMediaCodecRenderer(
         val c = codec ?: return MoonBridge.DR_OK
         if (!running.get()) return MoonBridge.DR_OK
         incomingBytesCounter.addAndGet(decodeUnitLength.toLong())
+        totalVideoBytesCounter.addAndGet(decodeUnitLength.toLong())
 
         // Buffer codec configuration NALUs (VPS/SPS/PPS) and submit together with the IDR slice
         if (decodeUnitType == MoonBridge.BUFFER_TYPE_VPS ||
@@ -222,8 +228,9 @@ class ExternalMediaCodecRenderer(
             inputBuffer.put(decodeUnitData, 0, decodeUnitLength)
 
             val flags = if (frameType == MoonBridge.FRAME_TYPE_IDR) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-            val ptsUs = if (receiveTimeUs > 0) receiveTimeUs else SystemClock.elapsedRealtimeNanos() / 1000L
-            c.queueInputBuffer(inputIndex, 0, decodeUnitLength, ptsUs, flags)
+            // Stamp monotonic submit time in microseconds so drainOutputLoop can measure exact hardware decode latency
+            val submitTimeUs = SystemClock.elapsedRealtimeNanos() / 1000L
+            c.queueInputBuffer(inputIndex, 0, decodeUnitLength, submitTimeUs, flags)
 
             if (frameType == MoonBridge.FRAME_TYPE_IDR) {
                 hasSubmittedFirstIdr = true
@@ -238,6 +245,8 @@ class ExternalMediaCodecRenderer(
     private fun drainOutputLoop(c: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         var frameCount = 0
+        var decodeLatencyUsSum = 0L
+        var decodeLatencySamples = 0
         var loggedFirstFrame = false
         var lastFpsTs = SystemClock.elapsedRealtime()
 
@@ -246,6 +255,14 @@ class ExternalMediaCodecRenderer(
                 val outIndex = c.dequeueOutputBuffer(info, 25_000L)
                 if (outIndex >= 0) {
                     if (!running.get()) break
+                    val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                    if (info.presentationTimeUs > 0L) {
+                        val latUs = nowUs - info.presentationTimeUs
+                        if (latUs in 0L..250_000L) {
+                            decodeLatencyUsSum += latUs
+                            decodeLatencySamples++
+                        }
+                    }
                     // Render immediately to the external display Surface (lowest possible latency)
                     c.releaseOutputBuffer(outIndex, true)
                     if (!loggedFirstFrame) {
@@ -260,6 +277,11 @@ class ExternalMediaCodecRenderer(
                         val bytes = incomingBytesCounter.getAndSet(0L)
                         val mbps = ((bytes * 8.0) / (elapsedMs / 1000.0) / 1_000_000.0).toFloat()
                         val fps = ((frameCount * 1000.0) / elapsedMs).toInt()
+                        val avgDecodeMs = if (decodeLatencySamples > 0) {
+                            (decodeLatencyUsSum.toDouble() / decodeLatencySamples / 1000.0).toFloat()
+                        } else {
+                            0f
+                        }
                         val rttPacked = try {
                             MoonBridge.getEstimatedRttInfo()
                         } catch (_: Throwable) {
@@ -267,8 +289,20 @@ class ExternalMediaCodecRenderer(
                         }
                         val rttMs = if (rttPacked > 0L) (rttPacked ushr 32).toInt() else 0
                         val rttVarMs = if (rttPacked > 0L) (rttPacked and 0xFFFFFFFFL).toInt() else 0
-                        onStatsUpdate(DecoderStats(fps, mbps, rttMs, rttVarMs, codecNameLabel))
+                        onStatsUpdate(
+                            DecoderStats(
+                                decodedFps = fps,
+                                actualBitrateMbps = mbps,
+                                decodeTimeMs = avgDecodeMs,
+                                rttMs = rttMs,
+                                rttVarMs = rttVarMs,
+                                totalVideoBytes = totalVideoBytesCounter.get(),
+                                codecName = codecNameLabel
+                            )
+                        )
                         frameCount = 0
+                        decodeLatencyUsSum = 0L
+                        decodeLatencySamples = 0
                         lastFpsTs = now
                     }
                 } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
