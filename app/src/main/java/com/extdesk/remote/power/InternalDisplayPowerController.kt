@@ -250,12 +250,14 @@ object InternalDisplayPowerController {
 
         val report = StringBuilder()
 
-        // Path B: Standard App-process BLE GATT
+        // Path B: Standard App-process BLE GATT (probes Vendor Service 00010000-... cleanly first)
+        val knownMac = LogitechHidppBleClient.findBondedLogitechMac(context.applicationContext)
         val appResult = try {
             LogitechHidppBleClient.probeAndSwitch(
                 context = context.applicationContext,
                 modeLabel = "App-GATT",
-                targetHostIndex = targetHostIndex
+                targetHostIndex = targetHostIndex,
+                knownMacAddress = knownMac
             )
         } catch (t: Throwable) {
             "[App-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
@@ -272,7 +274,8 @@ object InternalDisplayPowerController {
                 "[Shizuku-GATT] SKIP: Shizuku UserService not bound"
             } else {
                 try {
-                    srv.probeLogitechBleHidpp(targetHostIndex) ?: "[Shizuku-GATT] ERR: null reply"
+                    srv.probeLogitechBleHidpp(knownMac ?: "", targetHostIndex)
+                        ?: "[Shizuku-GATT] ERR: null reply"
                 } catch (t: Throwable) {
                     "[Shizuku-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
                 }

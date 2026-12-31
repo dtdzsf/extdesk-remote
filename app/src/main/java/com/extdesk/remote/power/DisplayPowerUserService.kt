@@ -160,7 +160,7 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
         }
     }
 
-    override fun probeLogitechBleHidpp(targetHostIndex: Int): String {
+    override fun probeLogitechBleHidpp(macAddress: String?, targetHostIndex: Int): String {
         val sb = StringBuilder()
         // Path A check: /dev/hidraw* visibility & permissions under shell UID
         sb.appendLine(probeHidrawNodes())
@@ -174,7 +174,8 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
                 LogitechHidppBleClient.probeAndSwitch(
                     context = ctx,
                     modeLabel = "Shizuku-GATT",
-                    targetHostIndex = targetHostIndex
+                    targetHostIndex = targetHostIndex,
+                    knownMacAddress = macAddress?.takeIf { it.isNotBlank() }
                 )
             )
         }
