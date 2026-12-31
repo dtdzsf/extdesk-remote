@@ -35,6 +35,7 @@ import com.extdesk.remote.diag.DiagLogger
 import com.extdesk.remote.input.ExclusiveInputCoordinator
 import com.extdesk.remote.input.InputEngineState
 import com.extdesk.remote.input.InputMode
+import com.extdesk.remote.input.LogiEasySwitchTrigger
 import com.extdesk.remote.input.RemoteInputEvent
 import com.extdesk.remote.power.InternalDisplayPowerController
 import com.extdesk.remote.stream.ExternalWindowStrategy
@@ -241,6 +242,26 @@ class SecondaryDisplayService : Service() {
             instance?.inputCoordinator?.clearRememberedDevices()
             instance?.syncStates()
         }
+
+        fun setLogiEasySwitchEnabled(enabled: Boolean) {
+            instance?.inputCoordinator?.setLogiEasySwitchEnabled(enabled)
+            instance?.syncStates()
+        }
+
+        fun setLogiEasySwitchTrigger(trigger: LogiEasySwitchTrigger) {
+            instance?.inputCoordinator?.setLogiEasySwitchTrigger(trigger)
+            instance?.syncStates()
+        }
+
+        fun setLogiEasySwitchTargetHost(targetHostIndex: Int) {
+            instance?.inputCoordinator?.setLogiEasySwitchTargetHost(targetHostIndex)
+            instance?.syncStates()
+        }
+
+        fun triggerLogiEasySwitchNow(targetHostIndex: Int) {
+            instance?.inputCoordinator?.triggerLogiEasySwitch(targetHostIndex)
+            instance?.syncStates()
+        }
     }
 
     private lateinit var displayManager: DisplayManager
@@ -360,11 +381,17 @@ class SecondaryDisplayService : Service() {
             }
         )
 
-        // Bridge StreamSessionManager StateFlow into companion StateFlow + external HUD
+        // Bridge StreamSessionManager & InputCoordinator StateFlows into companion StateFlows + external HUD
         streamStateCollectorThread = Thread({
             var last: StreamSessionState? = null
             var lastTraffic: TrafficSummary? = null
+            var lastInput: InputEngineState? = null
             while (instance === this) {
+                val curInput = inputCoordinator?.state?.value
+                if (curInput != null && curInput != lastInput) {
+                    _inputState.value = curInput
+                    lastInput = curInput
+                }
                 val cur = streamManager?.state?.value
                 val curTraffic = streamManager?.trafficSummary?.value
                 if (curTraffic != null && curTraffic != lastTraffic) {

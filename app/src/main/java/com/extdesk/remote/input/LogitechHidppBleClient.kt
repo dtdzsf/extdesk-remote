@@ -479,18 +479,20 @@ object LogitechHidppBleClient {
                 }
 
                 if (changeHostFeatIdx != null) {
-                    // Query current host channel (read-only)
-                    notifyQueue.clear()
-                    val infoReq = LogitechHidppProtocol.buildGetHostInfoRequest(changeHostFeatIdx, workingIncludeReportId)
-                    val infoWr = writeCharSync(cand.writeChar, infoReq, workingWriteType)
-                    log("  TX GetHostInfo(feat=0x${"%02X".format(changeHostFeatIdx)}) writeStatus=$infoWr")
-                    val infoItem = notifyQueue.poll(900, TimeUnit.MILLISECONDS)
-                    if (infoItem != null) {
-                        log("  RX HostInfo: ${LogitechHidppProtocol.toHex(infoItem.second)}")
-                        val parsedInfo = LogitechHidppProtocol.parseResponse(infoItem.second)
-                            ?.let { LogitechHidppProtocol.parseHostInfo(it, changeHostFeatIdx) }
-                        if (parsedInfo != null) {
-                            log("  ACTIVE CHANNEL: #${parsedInfo.currentChannelNumber} / ${parsedInfo.hostCount} (flags=0x${"%02X".format(parsedInfo.flags)})")
+                    // Query current host channel only during read-only probes (skip during active switch for ~100ms faster jump)
+                    if (targetHostIndex !in 0..2) {
+                        notifyQueue.clear()
+                        val infoReq = LogitechHidppProtocol.buildGetHostInfoRequest(changeHostFeatIdx, workingIncludeReportId)
+                        val infoWr = writeCharSync(cand.writeChar, infoReq, workingWriteType)
+                        log("  TX GetHostInfo(feat=0x${"%02X".format(changeHostFeatIdx)}) writeStatus=$infoWr")
+                        val infoItem = notifyQueue.poll(900, TimeUnit.MILLISECONDS)
+                        if (infoItem != null) {
+                            log("  RX HostInfo: ${LogitechHidppProtocol.toHex(infoItem.second)}")
+                            val parsedInfo = LogitechHidppProtocol.parseResponse(infoItem.second)
+                                ?.let { LogitechHidppProtocol.parseHostInfo(it, changeHostFeatIdx) }
+                            if (parsedInfo != null) {
+                                log("  ACTIVE CHANNEL: #${parsedInfo.currentChannelNumber} / ${parsedInfo.hostCount} (flags=0x${"%02X".format(parsedInfo.flags)})")
+                            }
                         }
                     }
 

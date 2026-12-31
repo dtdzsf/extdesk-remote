@@ -2,9 +2,16 @@ package com.extdesk.remote.input
 
 import android.content.Context
 import com.extdesk.remote.diag.DiagLogger
+import com.extdesk.remote.power.InternalDisplayPowerController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+enum class LogiEasySwitchTrigger(val label: String, val mouseButton: Int) {
+    BACK_BUTTON("后退键 (推荐)", RemoteInputEvent.BUTTON_SIDE_1),
+    FORWARD_BUTTON("前进键", RemoteInputEvent.BUTTON_SIDE_2),
+    MIDDLE_BUTTON("滚轮中键", RemoteInputEvent.BUTTON_MIDDLE)
+}
 
 data class InputEngineState(
     val selectedMode: InputMode = InputMode.SHIZUKU_EVDEV,
@@ -17,7 +24,11 @@ data class InputEngineState(
     val grabbedDeviceIds: Set<String> = emptySet(),
     val rememberedEvdevSignatures: Set<String> = emptySet(),
     val autoRegrabEnabled: Boolean = true,
-    val autoRegrabPausedByUser: Boolean = false
+    val autoRegrabPausedByUser: Boolean = false,
+    val logiEasySwitchEnabled: Boolean = false,
+    val logiEasySwitchTrigger: LogiEasySwitchTrigger = LogiEasySwitchTrigger.BACK_BUTTON,
+    val logiEasySwitchTargetHost: Int = 0,
+    val logiEasySwitchLastStatus: String = ""
 )
 
 class ExclusiveInputCoordinator(
@@ -31,6 +42,9 @@ class ExclusiveInputCoordinator(
         private const val KEY_REMEMBERED_SIGS = "remembered_evdev_sigs"
         private const val KEY_AUTO_REGRAB = "auto_regrab_enabled"
         private const val KEY_PREFERRED_MODE = "preferred_evdev_mode"
+        private const val KEY_LOGI_ES_ENABLED = "logi_easy_switch_enabled"
+        private const val KEY_LOGI_ES_TRIGGER = "logi_easy_switch_trigger"
+        private const val KEY_LOGI_ES_TARGET = "logi_easy_switch_target_host"
 
         /**
          * Pure helper for matching scanned devices against remembered signatures
@@ -43,14 +57,41 @@ class ExclusiveInputCoordinator(
             if (rememberedSignatures.isEmpty()) return emptyList()
             return scanned.filter { it.signature in rememberedSignatures }.map { it.id }
         }
+
+        /**
+         * Pure helper determining whether a mouse button event should be intercepted
+         * (swallowed, not sent to remote PC) for Logitech Easy-Switch channel hopping.
+         */
+        fun shouldInterceptForEasySwitch(
+            event: RemoteInputEvent,
+            enabled: Boolean,
+            trigger: LogiEasySwitchTrigger
+        ): Boolean = enabled && event is RemoteInputEvent.MouseButton && event.button == trigger.mouseButton
     }
 
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<InputEngineState> = _state.asStateFlow()
 
     @Volatile
     private var manuallyReleased = false
+
+    private val interceptedOnEvent: (RemoteInputEvent) -> Unit = { event ->
+        val st = _state.value
+        if (shouldInterceptForEasySwitch(event, st.logiEasySwitchEnabled, st.logiEasySwitchTrigger)) {
+            if ((event as RemoteInputEvent.MouseButton).pressed) {
+                DiagLogger.i(
+                    TAG,
+                    "Easy-Switch hotkey (${st.logiEasySwitchTrigger.label}) pressed -> switching Logitech mouse to Channel ${st.logiEasySwitchTargetHost + 1}"
+                )
+                triggerLogiEasySwitch(st.logiEasySwitchTargetHost)
+            }
+            // Swallow both press & release so the remote PC never sees a stray Back/Forward/Middle click
+        } else {
+            onEvent(event)
+        }
+    }
 
     private val statusCallback: (Boolean, String) -> Unit = { active, msg ->
         _state.value = _state.value.copy(
@@ -61,10 +102,10 @@ class ExclusiveInputCoordinator(
         onActiveLabelChanged(msg)
     }
 
-    private val usbProvider = UsbHidExclusiveProvider(context, onEvent, statusCallback)
+    private val usbProvider = UsbHidExclusiveProvider(context, interceptedOnEvent, statusCallback)
     private val evdevProvider = EvdevGrabProvider(
         context = context,
-        onEvent = onEvent,
+        onEvent = interceptedOnEvent,
         onStatusChanged = statusCallback,
         onDeviceDetached = { detachedPath ->
             _state.value = _state.value.copy(
@@ -82,11 +123,51 @@ class ExclusiveInputCoordinator(
         val autoRegrab = prefs.getBoolean(KEY_AUTO_REGRAB, true)
         val savedModeName = prefs.getString(KEY_PREFERRED_MODE, InputMode.SHIZUKU_EVDEV.name)
         val savedMode = InputMode.entries.firstOrNull { it.name == savedModeName } ?: InputMode.SHIZUKU_EVDEV
+        val esEnabled = prefs.getBoolean(KEY_LOGI_ES_ENABLED, false)
+        val esTriggerName = prefs.getString(KEY_LOGI_ES_TRIGGER, LogiEasySwitchTrigger.BACK_BUTTON.name)
+        val esTrigger = LogiEasySwitchTrigger.entries.firstOrNull { it.name == esTriggerName }
+            ?: LogiEasySwitchTrigger.BACK_BUTTON
+        val esTarget = prefs.getInt(KEY_LOGI_ES_TARGET, 0).coerceIn(0, 2)
         return InputEngineState(
             selectedMode = savedMode,
             rememberedEvdevSignatures = savedSigs,
-            autoRegrabEnabled = autoRegrab
+            autoRegrabEnabled = autoRegrab,
+            logiEasySwitchEnabled = esEnabled,
+            logiEasySwitchTrigger = esTrigger,
+            logiEasySwitchTargetHost = esTarget
         )
+    }
+
+    fun setLogiEasySwitchEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOGI_ES_ENABLED, enabled).apply()
+        _state.value = _state.value.copy(logiEasySwitchEnabled = enabled)
+        DiagLogger.i(TAG, "Logitech Easy-Switch mouse hotkey -> $enabled")
+    }
+
+    fun setLogiEasySwitchTrigger(trigger: LogiEasySwitchTrigger) {
+        prefs.edit().putString(KEY_LOGI_ES_TRIGGER, trigger.name).apply()
+        _state.value = _state.value.copy(logiEasySwitchTrigger = trigger)
+        DiagLogger.i(TAG, "Logitech Easy-Switch trigger button -> ${trigger.label}")
+    }
+
+    fun setLogiEasySwitchTargetHost(targetHostIndex: Int) {
+        val clamped = targetHostIndex.coerceIn(0, 2)
+        prefs.edit().putInt(KEY_LOGI_ES_TARGET, clamped).apply()
+        _state.value = _state.value.copy(logiEasySwitchTargetHost = clamped)
+        DiagLogger.i(TAG, "Logitech Easy-Switch target channel -> Channel ${clamped + 1}")
+    }
+
+    fun triggerLogiEasySwitch(targetHostIndex: Int) {
+        val clamped = targetHostIndex.coerceIn(0, 2)
+        _state.value = _state.value.copy(logiEasySwitchLastStatus = "正在切换到通道 ${clamped + 1}...")
+        InternalDisplayPowerController.fastSwitchLogitechChannelAsync(
+            context = appContext,
+            targetHostIndex = clamped
+        ) { ok, msg ->
+            _state.value = _state.value.copy(
+                logiEasySwitchLastStatus = if (ok) msg else "切换失败: ${msg.lineSequence().firstOrNull().orEmpty()}"
+            )
+        }
     }
 
     fun setAutoRegrabEnabled(enabled: Boolean) {

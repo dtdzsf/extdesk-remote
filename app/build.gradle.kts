@@ -128,8 +128,8 @@ android {
         applicationId = "com.extdesk.remote"
         minSdk = 30
         targetSdk = 35
-        versionCode = 111
-        versionName = "1.0.11"
+        versionCode = 112
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

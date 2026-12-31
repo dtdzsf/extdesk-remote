@@ -78,4 +78,38 @@ class LogitechHidppProtocolTest {
         assertEquals(1, hostInfo.currentHostIndex)
         assertEquals(2, hostInfo.currentChannelNumber)
     }
+
+    @Test
+    fun easySwitchButtonInterceptor_swallowsOnlyConfiguredButtonWhenEnabled() {
+        val backDown = RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_SIDE_1, true, "SHZ-EV")
+        val backUp = RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_SIDE_1, false, "SHZ-EV")
+        val leftDown = RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_LEFT, true, "SHZ-EV")
+        val fwdDown = RemoteInputEvent.MouseButton(RemoteInputEvent.BUTTON_SIDE_2, true, "SHZ-EV")
+
+        assertTrue(
+            ExclusiveInputCoordinator.shouldInterceptForEasySwitch(
+                backDown, enabled = true, trigger = LogiEasySwitchTrigger.BACK_BUTTON
+            )
+        )
+        assertTrue(
+            ExclusiveInputCoordinator.shouldInterceptForEasySwitch(
+                backUp, enabled = true, trigger = LogiEasySwitchTrigger.BACK_BUTTON
+            )
+        )
+        assertFalse(
+            ExclusiveInputCoordinator.shouldInterceptForEasySwitch(
+                leftDown, enabled = true, trigger = LogiEasySwitchTrigger.BACK_BUTTON
+            )
+        )
+        assertFalse(
+            ExclusiveInputCoordinator.shouldInterceptForEasySwitch(
+                fwdDown, enabled = true, trigger = LogiEasySwitchTrigger.BACK_BUTTON
+            )
+        )
+        assertFalse(
+            ExclusiveInputCoordinator.shouldInterceptForEasySwitch(
+                backDown, enabled = false, trigger = LogiEasySwitchTrigger.BACK_BUTTON
+            )
+        )
+    }
 }

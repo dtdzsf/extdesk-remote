@@ -234,12 +234,83 @@ object InternalDisplayPowerController {
         context.startActivity(intent)
     }
 
+    private const val PREFS_LOGI = "extdesk_logi_cache"
+    private const val KEY_LOGI_MAC = "last_logi_mac"
+
+    @Volatile
+    private var lastFastSwitchMs: Long = 0L
+
+    /**
+     * Ultra-fast (~0.2s) Logitech Easy-Switch via Shizuku privileged HOGP (0x1812 / 0x2A4D).
+     * Skips the slow unprivileged App-GATT probe completely.
+     *
+     * @param targetHostIndex 0 = Channel 1, 1 = Channel 2, 2 = Channel 3.
+     * @return true if the HID++ 0x1814 setCurrentHost command was sent.
+     */
+    fun fastSwitchLogitechChannelAsync(
+        context: Context,
+        targetHostIndex: Int,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) {
+        if (targetHostIndex !in 0..2) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastFastSwitchMs < 1200L) {
+            DiagLogger.i("LogiHidpp", "Fast Easy-Switch debounced (within 1.2s cooldown)")
+            return
+        }
+        lastFastSwitchMs = now
+
+        val appCtx = context.applicationContext
+        Thread({
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            val srv = powerService
+            if (srv == null) {
+                val msg = "Shizuku 服务未连接，无法执行蓝牙切通道"
+                DiagLogger.w("LogiHidpp", msg)
+                onComplete?.invoke(false, msg)
+                return@Thread
+            }
+
+            val prefs = appCtx.getSharedPreferences(PREFS_LOGI, Context.MODE_PRIVATE)
+            val liveMac = LogitechHidppBleClient.findBondedLogitechMac(appCtx)
+            val mac = if (!liveMac.isNullOrBlank()) {
+                prefs.edit().putString(KEY_LOGI_MAC, liveMac).apply()
+                liveMac
+            } else {
+                prefs.getString(KEY_LOGI_MAC, "") ?: ""
+            }
+
+            if (mac.isBlank()) {
+                val msg = "未找到已配对的罗技蓝牙鼠标（请先授予附近设备权限或运行一次探测）"
+                DiagLogger.w("LogiHidpp", msg)
+                onComplete?.invoke(false, msg)
+                return@Thread
+            }
+
+            val res = try {
+                srv.probeLogitechBleHidpp(mac, targetHostIndex) ?: "[Shizuku-GATT] ERR: null reply"
+            } catch (t: Throwable) {
+                "[Shizuku-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
+            }
+            val elapsed = android.os.SystemClock.elapsedRealtime() - t0
+            val ok = res.contains("SWITCH_SENT")
+            if (ok) {
+                DiagLogger.i(
+                    "LogiHidpp",
+                    "Fast Easy-Switch -> Channel ${targetHostIndex + 1} OK in ${elapsed}ms (MAC=$mac)"
+                )
+            } else {
+                DiagLogger.w("LogiHidpp", "Fast Easy-Switch -> Channel ${targetHostIndex + 1} failed (${elapsed}ms):")
+                res.lines().forEach { if (it.isNotBlank()) DiagLogger.w("LogiHidpp", "  $it") }
+            }
+            onComplete?.invoke(ok, if (ok) "已切换至通道 ${targetHostIndex + 1} (${elapsed}ms)" else res)
+        }, "LogiFastSwitch").start()
+    }
+
     /**
      * Runs the MX Master 3S HID++ 2.0 BLE probe / Easy-Switch test across:
-     * - Path B: Standard App BLE GATT (Logitech vendor service 00010000-... without Shizuku)
-     * - Path A + C: Shizuku (com.android.shell) /dev/hidraw* check + privileged BLE GATT (0x1812 / 0x2A4D)
-     *
-     * @param targetHostIndex -1 for read-only probe, or 0..2 for Easy-Switch Channel 1..3.
+     * - If switching (targetHostIndex in 0..2) and Shizuku is bound: goes straight to Shizuku-GATT (~0.2s)
+     * - If read-only probe (targetHostIndex == -1): probes both App-GATT and Shizuku-GATT for full diagnostics.
      */
     suspend fun probeOrSwitchLogitechMouse(
         context: Context,
@@ -248,41 +319,47 @@ object InternalDisplayPowerController {
         val actionLabel = if (targetHostIndex in 0..2) "试切通道 ${targetHostIndex + 1}" else "只读探测"
         DiagLogger.i("LogiHidpp", "=== Starting MX Master 3S HID++ BLE test ($actionLabel) ===")
 
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREFS_LOGI, Context.MODE_PRIVATE)
+        val liveMac = LogitechHidppBleClient.findBondedLogitechMac(appCtx)
+        val knownMac = if (!liveMac.isNullOrBlank()) {
+            prefs.edit().putString(KEY_LOGI_MAC, liveMac).apply()
+            liveMac
+        } else {
+            prefs.getString(KEY_LOGI_MAC, null)
+        }
+
         val report = StringBuilder()
 
-        // Path B: Standard App-process BLE GATT (probes Vendor Service 00010000-... cleanly first)
-        val knownMac = LogitechHidppBleClient.findBondedLogitechMac(context.applicationContext)
-        val appResult = try {
-            LogitechHidppBleClient.probeAndSwitch(
-                context = context.applicationContext,
-                modeLabel = "App-GATT",
-                targetHostIndex = targetHostIndex,
-                knownMacAddress = knownMac
-            )
-        } catch (t: Throwable) {
-            "[App-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
-        }
-        report.appendLine(appResult)
-        appResult.lines().forEach { if (it.isNotBlank()) DiagLogger.i("LogiHidpp", it) }
-
-        val alreadySwitched = targetHostIndex in 0..2 && appResult.contains("SWITCH_SENT")
-
-        // Path A + C: Shizuku UserService (com.android.shell with BLUETOOTH_PRIVILEGED)
-        if (!alreadySwitched) {
-            val srv = powerService
-            val shizukuResult = if (srv == null) {
-                "[Shizuku-GATT] SKIP: Shizuku UserService not bound"
-            } else {
-                try {
-                    srv.probeLogitechBleHidpp(knownMac ?: "", targetHostIndex)
-                        ?: "[Shizuku-GATT] ERR: null reply"
-                } catch (t: Throwable) {
-                    "[Shizuku-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
-                }
+        // During read-only probe, also test App-GATT; during active switch, go straight to fast Shizuku-GATT!
+        if (targetHostIndex !in 0..2) {
+            val appResult = try {
+                LogitechHidppBleClient.probeAndSwitch(
+                    context = appCtx,
+                    modeLabel = "App-GATT",
+                    targetHostIndex = targetHostIndex,
+                    knownMacAddress = knownMac
+                )
+            } catch (t: Throwable) {
+                "[App-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
             }
-            report.appendLine(shizukuResult)
-            shizukuResult.lines().forEach { if (it.isNotBlank()) DiagLogger.i("LogiHidpp", it) }
+            report.appendLine(appResult)
+            appResult.lines().forEach { if (it.isNotBlank()) DiagLogger.i("LogiHidpp", it) }
         }
+
+        val srv = powerService
+        val shizukuResult = if (srv == null) {
+            "[Shizuku-GATT] SKIP: Shizuku UserService not bound"
+        } else {
+            try {
+                srv.probeLogitechBleHidpp(knownMac ?: "", targetHostIndex)
+                    ?: "[Shizuku-GATT] ERR: null reply"
+            } catch (t: Throwable) {
+                "[Shizuku-GATT] ERR: ${t.javaClass.simpleName}: ${t.message}"
+            }
+        }
+        report.appendLine(shizukuResult)
+        shizukuResult.lines().forEach { if (it.isNotBlank()) DiagLogger.i("LogiHidpp", it) }
 
         DiagLogger.i("LogiHidpp", "=== MX Master 3S HID++ BLE test finished ===")
         report.toString().trim()

@@ -77,6 +77,7 @@ import com.extdesk.remote.display.ExternalContentMode
 import com.extdesk.remote.display.OemCompatibilityProfile
 import com.extdesk.remote.display.SecondaryDisplayService
 import com.extdesk.remote.input.InputMode
+import com.extdesk.remote.input.LogiEasySwitchTrigger
 import com.extdesk.remote.input.RemoteInputEvent
 import com.extdesk.remote.power.InternalDisplayPowerController
 import com.extdesk.remote.stream.ExternalWindowStrategy
@@ -1003,10 +1004,25 @@ private fun ControlTab(hostManager: SunshineHostManager) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InputTab(hostManager: SunshineHostManager) {
+    val context = LocalContext.current
     val inputState by SecondaryDisplayService.inputState.collectAsState()
     val serviceState by SecondaryDisplayService.serviceState.collectAsState()
     val prefs by hostManager.preferences.collectAsState()
     var selectedEvdevPaths by remember { mutableStateOf(setOf<String>()) }
+
+    val btPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        DiagLogger.i("InputTab", "BLUETOOTH_CONNECT granted=$granted")
+    }
+
+    fun ensureBtConnectPerm() {
+        if (Build.VERSION.SDK_INT >= 31 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+        ) {
+            btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1240,6 +1256,82 @@ private fun InputTab(hostManager: SunshineHostManager) {
                         color = Color(0xFF94A3B8)
                     )
                 }
+            }
+        }
+
+        // Logitech MX Master 3S Easy-Switch Hardware KVM Shortcut Card
+        SectionCard(title = "罗技 Easy-Switch 快捷键切设备 (免翻鼠标)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("按鼠标功能键直接切回电脑通道", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "独占期间拦截所选按键（不误触远程桌面），通过 Shizuku 蓝牙 HID++ 0.2s 极速跳到目标通道",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+                Switch(
+                    checked = inputState.logiEasySwitchEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled) ensureBtConnectPerm()
+                        SecondaryDisplayService.setLogiEasySwitchEnabled(enabled)
+                    }
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text("触发按键", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                LogiEasySwitchTrigger.entries.forEach { trig ->
+                    FilterChip(
+                        selected = inputState.logiEasySwitchTrigger == trig,
+                        onClick = { SecondaryDisplayService.setLogiEasySwitchTrigger(trig) },
+                        label = { Text(trig.label, fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Text("按下后切换到目标通道（例如公司电脑在通道 1）", fontSize = 12.sp, color = Color(0xFF94A3B8))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(0, 1, 2).forEach { hostIdx ->
+                    FilterChip(
+                        selected = inputState.logiEasySwitchTargetHost == hostIdx,
+                        onClick = { SecondaryDisplayService.setLogiEasySwitchTargetHost(hostIdx) },
+                        label = { Text("通道 ${hostIdx + 1}", fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        ensureBtConnectPerm()
+                        SecondaryDisplayService.triggerLogiEasySwitchNow(inputState.logiEasySwitchTargetHost)
+                    },
+                    enabled = inputState.shizukuReady
+                ) { Text("立即切至通道 ${inputState.logiEasySwitchTargetHost + 1}") }
+            }
+
+            if (inputState.logiEasySwitchLastStatus.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = inputState.logiEasySwitchLastStatus,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF38BDF8)
+                )
             }
         }
     }
