@@ -178,7 +178,7 @@ class StreamSessionManager(private val context: Context) {
             .setLaunchRefreshRate(fps)
             .setClientRefreshRateX100((externalRefreshRate.coerceIn(30f, 120f) * 100f).roundToInt())
             .setBitrate(prefs.bitrateMbps * 1000)
-            .setEnableSops(false) // Keep native monitor/Apollo virtual display resolution untouched
+            .setEnableSops(true) // Allow Sunshine/Apollo to auto-match host resolution to external display (e.g. 1080p/2K)
             .enableLocalAudioPlayback(!prefs.playAudioOnPhone)
             .setAudioConfiguration(MoonBridge.AUDIO_CONFIGURATION_STEREO)
             .setSupportedVideoFormats(videoFormats)

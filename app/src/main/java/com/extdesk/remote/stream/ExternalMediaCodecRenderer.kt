@@ -86,8 +86,9 @@ class ExternalMediaCodecRenderer(
             }
 
             val mediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
-                setInteger(MediaFormat.KEY_MAX_WIDTH, width)
-                setInteger(MediaFormat.KEY_MAX_HEIGHT, height)
+                // Allow seamless dynamic resolution changes (e.g. host briefly sending 2K before switching to 1080p)
+                setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(width, 3840))
+                setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(height, 2160))
                 setInteger(MediaFormat.KEY_FRAME_RATE, configuredFps)
                 setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time priority
                 setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())

@@ -20,8 +20,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Display
+import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -237,6 +239,7 @@ class SecondaryDisplayService : Service() {
 
     private lateinit var displayManager: DisplayManager
     private lateinit var inputManager: InputManager
+    private var streamWakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val debouncedInputScan = Runnable { refreshInputDevicesAsync() }
 
@@ -312,6 +315,7 @@ class SecondaryDisplayService : Service() {
 
         override fun onDisplayChanged(displayId: Int) {
             if (_serviceState.value.externalDisplay?.displayId == displayId) {
+                DiagLogger.i(TAG, "Display changed: #$displayId")
                 scanExternalDisplay()
             }
         }
@@ -554,7 +558,7 @@ class SecondaryDisplayService : Service() {
             isFocusableInTouchMode = false
         }
 
-        val hudView = StreamHudOverlayView(displayCtx).apply {
+        val hudView = StreamHudOverlayView(displayCtx, info.width).apply {
             visibility = if (req.prefs.showPerformanceHud) View.VISIBLE else View.GONE
         }
         hudVisible = req.prefs.showPerformanceHud
@@ -569,13 +573,13 @@ class SecondaryDisplayService : Service() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-        container.addView(
-            hudView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
+        // Strictly bound HUD to its compact top-right corner box so HWC keeps the video layer untouched
+        val hudLp = FrameLayout.LayoutParams(hudView.hudWidthPx, hudView.hudHeightPx, Gravity.TOP or Gravity.END).apply {
+            topMargin = hudView.hudMarginPx
+            rightMargin = hudView.hudMarginPx
+        }
+        container.addView(hudView, hudLp)
+        acquireStreamWakeLock()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             private var started = false
@@ -753,10 +757,36 @@ class SecondaryDisplayService : Service() {
         }, "ExtDeskQuitApp").start()
     }
 
+    private fun acquireStreamWakeLock() {
+        try {
+            if (streamWakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            streamWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ExtDesk::RemoteStreamWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L) // up to 6 hours per session
+            }
+            DiagLogger.i(TAG, "Acquired PARTIAL_WAKE_LOCK for active remote stream")
+        } catch (t: Throwable) {
+            DiagLogger.w(TAG, "Failed to acquire WakeLock: ${t.message}")
+        }
+    }
+
+    private fun releaseStreamWakeLock() {
+        try {
+            if (streamWakeLock?.isHeld == true) {
+                streamWakeLock?.release()
+                DiagLogger.i(TAG, "Released PARTIAL_WAKE_LOCK")
+            }
+        } catch (_: Throwable) {
+        }
+        streamWakeLock = null
+    }
+
     private fun stopActiveStreamAndDetach(reason: String = "unspecified") {
         if (mountedView != null || fallbackPresentation != null) {
             DiagLogger.i(TAG, "Detaching external display content (reason=$reason)")
         }
+        releaseStreamWakeLock()
         activeStreamRequest = null
         activeStreamSurface = null
         hudOverlayView = null
