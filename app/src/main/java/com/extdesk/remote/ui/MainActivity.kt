@@ -679,6 +679,7 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                     when (serviceState.contentMode) {
                         ExternalContentMode.REMOTE_STREAM -> "Sunshine / Apollo 远程桌面"
                         ExternalContentMode.DIAGNOSTIC_CANVAS -> "离线硬件自检画布 (${serviceState.diagnosticFps} FPS)"
+                        ExternalContentMode.PRIVACY_CURTAIN -> "纯黑隐私待机 (已阻止手机镜像，等待手动连接)"
                         ExternalContentMode.NONE -> "空闲"
                     }
                 }",
@@ -703,6 +704,27 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                 fontSize = 12.sp,
                 color = if (inputState.active) Color(0xFF4ADE80) else Color(0xFF94A3B8)
             )
+            Spacer(Modifier.height(8.dp))
+
+            // Auto Pure-Black Privacy Curtain (blocks phone screen mirroring on HDMI plug-in / disconnect)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("插入即黑屏防镜像 (隐私待机幕布)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("接入 HDMI 未连接电脑前或断开串流后自动黑屏，绝不镜像手机桌面/微信", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                }
+                Switch(
+                    checked = prefs.autoPrivacyCurtain,
+                    onCheckedChange = { enabled ->
+                        hostManager.updatePreferences(prefs.copy(autoPrivacyCurtain = enabled))
+                        SecondaryDisplayService.setAutoPrivacyCurtain(enabled)
+                    }
+                )
+            }
+
             Spacer(Modifier.height(8.dp))
 
             // Toggleable External Monitor Performance HUD
@@ -774,7 +796,7 @@ private fun ControlTab(hostManager: SunshineHostManager) {
                     OutlinedButton(
                         onClick = { SecondaryDisplayService.stopRemoteStream() }
                     ) { Text("仅暂停串流") }
-                } else if (serviceState.overlayAttached) {
+                } else if (serviceState.contentMode == ExternalContentMode.DIAGNOSTIC_CANVAS) {
                     Button(
                         onClick = { SecondaryDisplayService.stopRemoteStream() },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))

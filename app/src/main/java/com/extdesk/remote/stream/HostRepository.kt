@@ -68,7 +68,8 @@ data class StreamPreferences(
     val playAudioOnPhone: Boolean = true,
     val mouseSensitivity: Float = 1.0f,
     val windowStrategy: ExternalWindowStrategy = ExternalWindowStrategy.OVERLAY,
-    val showPerformanceHud: Boolean = true
+    val showPerformanceHud: Boolean = true,
+    val autoPrivacyCurtain: Boolean = true
 )
 
 class HostRepository(context: Context) {
@@ -144,7 +145,8 @@ class HostRepository(context: Context) {
             mouseSensitivity = prefs.getFloat("pref_mouse_sens", 1.0f).coerceIn(0.3f, 3.0f),
             windowStrategy = ExternalWindowStrategy.entries.getOrNull(prefs.getInt("pref_win_strategy", 0))
                 ?: ExternalWindowStrategy.OVERLAY,
-            showPerformanceHud = prefs.getBoolean("pref_show_hud", true)
+            showPerformanceHud = prefs.getBoolean("pref_show_hud", true),
+            autoPrivacyCurtain = prefs.getBoolean("pref_privacy_curtain", true)
         )
     }
 
@@ -158,6 +160,7 @@ class HostRepository(context: Context) {
             .putFloat("pref_mouse_sens", p.mouseSensitivity)
             .putInt("pref_win_strategy", p.windowStrategy.ordinal)
             .putBoolean("pref_show_hud", p.showPerformanceHud)
+            .putBoolean("pref_privacy_curtain", p.autoPrivacyCurtain)
             .apply()
     }
 }

@@ -38,6 +38,7 @@ import com.extdesk.remote.input.InputMode
 import com.extdesk.remote.input.RemoteInputEvent
 import com.extdesk.remote.power.InternalDisplayPowerController
 import com.extdesk.remote.stream.ExternalWindowStrategy
+import com.extdesk.remote.stream.HostRepository
 import com.extdesk.remote.stream.SavedHost
 import com.extdesk.remote.stream.StreamPreferences
 import com.extdesk.remote.stream.StreamSessionManager
@@ -64,6 +65,7 @@ data class ExternalDisplayInfo(
 
 enum class ExternalContentMode {
     NONE,
+    PRIVACY_CURTAIN,
     DIAGNOSTIC_CANVAS,
     REMOTE_STREAM
 }
@@ -185,6 +187,10 @@ class SecondaryDisplayService : Service() {
             instance?.updateHudVisibility(visible)
         }
 
+        fun setAutoPrivacyCurtain(enabled: Boolean) {
+            instance?.updateAutoPrivacyCurtain(enabled)
+        }
+
         fun applyLiveBitrate(newBitrateMbps: Int) {
             instance?.reapplyStreamBitrate(newBitrateMbps)
         }
@@ -262,6 +268,12 @@ class SecondaryDisplayService : Service() {
     private var hudVisible: Boolean = true
 
     @Volatile
+    private var autoPrivacyCurtain: Boolean = true
+
+    @Volatile
+    private var preferredWindowStrategy: ExternalWindowStrategy = ExternalWindowStrategy.OVERLAY
+
+    @Volatile
     private var bitrateSwitchingNote: String? = null
 
     private val bitrateSwitchLock = Any()
@@ -328,6 +340,10 @@ class SecondaryDisplayService : Service() {
         instance = this
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
+        val savedPrefs = HostRepository(this).loadStreamPreferences()
+        autoPrivacyCurtain = savedPrefs.autoPrivacyCurtain
+        preferredWindowStrategy = savedPrefs.windowStrategy
+        hudVisible = savedPrefs.showPerformanceHud
         createNotificationChannel()
 
         streamManager = StreamSessionManager(this)
@@ -496,11 +512,52 @@ class SecondaryDisplayService : Service() {
             supportedModesSummary = modesSummary
         )
         _serviceState.value = _serviceState.value.copy(externalDisplay = info)
+
+        // Automatically black out the external display on attach (preventing phone screen mirroring)
+        // when no stream/diagnostic canvas is active and Privacy Curtain is enabled.
+        if (autoPrivacyCurtain &&
+            _serviceState.value.contentMode == ExternalContentMode.NONE &&
+            Settings.canDrawOverlays(this)
+        ) {
+            mountPrivacyCurtain(target)
+        }
         return target
     }
 
+    private fun mountPrivacyCurtain(display: Display) {
+        val curtain = View(createDisplayContext(display)).apply {
+            setBackgroundColor(Color.BLACK)
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+        if (attachViewToExternalDisplay(display, curtain, preferredWindowStrategy)) {
+            DiagLogger.i(TAG, "Privacy curtain mounted on display #${display.displayId} (phone screen mirroring blocked)")
+            _serviceState.value = _serviceState.value.copy(
+                overlayAttached = true,
+                contentMode = ExternalContentMode.PRIVACY_CURTAIN,
+                lastError = null
+            )
+            updateNotification()
+        }
+    }
+
+    private fun updateAutoPrivacyCurtain(enabled: Boolean) {
+        autoPrivacyCurtain = enabled
+        mainHandler.post {
+            if (enabled) {
+                val disp = findExternalDisplay()
+                if (disp != null && _serviceState.value.contentMode == ExternalContentMode.NONE) {
+                    mountPrivacyCurtain(disp)
+                }
+            } else if (_serviceState.value.contentMode == ExternalContentMode.PRIVACY_CURTAIN) {
+                stopActiveStreamAndDetach("user_disable_curtain", restorePrivacyCurtain = false)
+            }
+        }
+    }
+
     private fun mountDiagnosticCanvas(strategy: ExternalWindowStrategy) {
-        stopActiveStreamAndDetach("switching_to_diagnostic_canvas")
+        preferredWindowStrategy = strategy
+        stopActiveStreamAndDetach("switching_to_diagnostic_canvas", restorePrivacyCurtain = false)
         val display = scanExternalDisplay()
         val info = _serviceState.value.externalDisplay
         if (display == null || info == null) {
@@ -532,7 +589,8 @@ class SecondaryDisplayService : Service() {
     }
 
     private fun mountRemoteStream(req: PendingStreamRequest) {
-        stopActiveStreamAndDetach("switching_to_remote_stream")
+        preferredWindowStrategy = req.prefs.windowStrategy
+        stopActiveStreamAndDetach("switching_to_remote_stream", restorePrivacyCurtain = false)
         val display = scanExternalDisplay()
         val info = _serviceState.value.externalDisplay
         if (display == null || info == null) {
@@ -782,7 +840,10 @@ class SecondaryDisplayService : Service() {
         streamWakeLock = null
     }
 
-    private fun stopActiveStreamAndDetach(reason: String = "unspecified") {
+    private fun stopActiveStreamAndDetach(
+        reason: String = "unspecified",
+        restorePrivacyCurtain: Boolean = true
+    ) {
         if (mountedView != null || fallbackPresentation != null) {
             DiagLogger.i(TAG, "Detaching external display content (reason=$reason)")
         }
@@ -819,6 +880,18 @@ class SecondaryDisplayService : Service() {
             contentMode = ExternalContentMode.NONE,
             diagnosticFps = 0
         )
+
+        // When user stops streaming while HDMI is still connected, immediately drop back
+        // to pure black privacy curtain so the phone screen never flashes onto the office monitor.
+        if (restorePrivacyCurtain &&
+            autoPrivacyCurtain &&
+            reason != "external_display_removed" &&
+            reason != "service_destroyed" &&
+            reason != "user_disable_curtain"
+        ) {
+            findExternalDisplay()?.let { mountPrivacyCurtain(it) }
+        }
+
         updateNotification()
     }
 
