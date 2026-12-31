@@ -13,6 +13,7 @@ import android.content.AttributionSource
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
+import android.os.IBinder
 import android.os.Process
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -223,6 +224,31 @@ object LogitechHidppBleClient {
             }
 
             @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int
+            ) {
+                if (Build.VERSION.SDK_INT < 33) {
+                    opStatusRef.set(status)
+                    @Suppress("DEPRECATION")
+                    opBytesRef.set(characteristic.value?.clone())
+                    opLatchRef.get()?.countDown()
+                }
+            }
+
+            override fun onCharacteristicRead(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray,
+                status: Int
+            ) {
+                opStatusRef.set(status)
+                opBytesRef.set(value.clone())
+                opLatchRef.get()?.countDown()
+            }
+
+            @Deprecated("Deprecated in API 33")
             override fun onCharacteristicChanged(
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic
@@ -278,6 +304,27 @@ object LogitechHidppBleClient {
                     gatt.readDescriptor(desc)
                 } catch (t: Throwable) {
                     log("  readDescriptor(${shortUuid(desc.uuid)}) threw ${t.javaClass.simpleName}: ${t.message}")
+                    opLatchRef.set(null)
+                    return -2 to null
+                }
+                if (!started) {
+                    opLatchRef.set(null)
+                    return -1 to null
+                }
+                latch.await(1500, TimeUnit.MILLISECONDS)
+                opLatchRef.set(null)
+                return opStatusRef.get() to opBytesRef.get()
+            }
+
+            fun readCharSync(ch: BluetoothGattCharacteristic): Pair<Int, ByteArray?> {
+                val latch = CountDownLatch(1)
+                opStatusRef.set(-999)
+                opBytesRef.set(null)
+                opLatchRef.set(latch)
+                val started = try {
+                    gatt.readCharacteristic(ch)
+                } catch (t: Throwable) {
+                    log("  readCharacteristic(${shortUuid(ch.uuid)}) threw ${t.javaClass.simpleName}: ${t.message}")
                     opLatchRef.set(null)
                     return -2 to null
                 }
@@ -464,31 +511,50 @@ object LogitechHidppBleClient {
                 return false
             }
 
-            // STEP 1: ALWAYS test Logitech Vendor Service (00010000-...) FIRST while mDeviceBusy is clean!
-            val vendorService = gatt.getService(UUID_LOGI_VENDOR_SERVICE)
-            if (vendorService != null) {
-                log("Found Logitech Vendor Service (${shortUuid(vendorService.uuid)}) with ${vendorService.characteristics.size} char(s):")
-                for (c in vendorService.characteristics) {
-                    val descs = c.descriptors.joinToString(",") { shortUuid(it.uuid) }
-                    log("  VendorChar ${shortUuid(c.uuid)} inst=${c.instanceId} props=0x${c.properties.toString(16)} descs=[$descs]")
-                }
-                val vChar = vendorService.getCharacteristic(UUID_LOGI_VENDOR_CHAR)
-                    ?: vendorService.characteristics.firstOrNull {
-                        (it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
+            // STEP 1: In unprivileged mode, test Logitech Vendor Service (00010000-...) FIRST while mDeviceBusy is clean.
+            // In privileged mode (Shizuku BLUETOOTH_PRIVILEGED=true), skip straight to HOGP 0x1812 first!
+            if (!privPerm) {
+                val vendorService = gatt.getService(UUID_LOGI_VENDOR_SERVICE)
+                if (vendorService != null) {
+                    log("Found Logitech Vendor Service (${shortUuid(vendorService.uuid)}) with ${vendorService.characteristics.size} char(s):")
+                    for (c in vendorService.characteristics) {
+                        val descs = c.descriptors.joinToString(",") { shortUuid(it.uuid) }
+                        log("  VendorChar ${shortUuid(c.uuid)} inst=${c.instanceId} props=0x${c.properties.toString(16)} descs=[$descs]")
                     }
-                if (vChar != null) {
-                    val ok = probeCandidate(
-                        CandidateChannel(
-                            label = "LogiVendor(00010001)",
-                            writeChar = vChar,
-                            notifyChar = vChar,
-                            preferIncludeReportId = false
+                    val vChar = vendorService.getCharacteristic(UUID_LOGI_VENDOR_CHAR)
+                        ?: vendorService.characteristics.firstOrNull {
+                            (it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
+                        }
+                    if (vChar != null) {
+                        // Quick read & short-report (7B 0x10) check on vendor char to see what it actually accepts
+                        val (rdSt, rdBytes) = readCharSync(vChar)
+                        log("  VendorChar read status=$rdSt bytes=${rdBytes?.let { LogitechHidppProtocol.toHex(it) } ?: "null"}")
+                        val ok = probeCandidate(
+                            CandidateChannel(
+                                label = "LogiVendor(00010001)",
+                                writeChar = vChar,
+                                notifyChar = vChar,
+                                preferIncludeReportId = false
+                            )
                         )
-                    )
-                    if (ok) return sb.toString().trim()
+                        if (ok) return sb.toString().trim()
+                        val short7 = byteArrayOf(
+                            LogitechHidppProtocol.REPORT_ID_SHORT,
+                            LogitechHidppProtocol.DEVICE_INDEX_DIRECT,
+                            0x00,
+                            LogitechHidppProtocol.SW_ID.toByte(),
+                            0x18, 0x14, 0x00
+                        )
+                        val s7St = writeCharSync(vChar, short7, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                        log("  VendorChar TX short7(0x10) writeStatus=$s7St")
+                        val s7Reply = notifyQueue.poll(400, TimeUnit.MILLISECONDS)
+                        if (s7Reply != null) {
+                            log("  VendorChar RX short7: ${LogitechHidppProtocol.toHex(s7Reply.second)}")
+                        }
+                    }
+                } else {
+                    log("Logitech Vendor Service 00010000-... not exposed")
                 }
-            } else {
-                log("Logitech Vendor Service 00010000-... not exposed")
             }
 
             // STEP 2: Test Standard HOGP HID Service (0x1812 -> 0x2A4D) ONLY when BLUETOOTH_PRIVILEGED is held
@@ -578,15 +644,17 @@ object LogitechHidppBleClient {
         if (Build.VERSION.SDK_INT < 31) return context
         return try {
             val cur = context.attributionSource
-            if (cur.uid == myUid && cur.packageName == context.packageName) {
+            val appCtxNull = context.applicationContext == null
+            if (cur.uid == myUid && cur.packageName == context.packageName && !appCtxNull) {
                 context
             } else {
                 val fixed = AttributionSource.Builder(myUid)
                     .setPackageName(context.packageName)
                     .build()
-                log("Rebuilding AttributionSource: was(uid=${cur.uid},pkg=${cur.packageName}) -> (uid=${fixed.uid},pkg=${fixed.packageName})")
+                log("Rebuilding ContextWrapper: attr(uid=${cur.uid},pkg=${cur.packageName})->(uid=${fixed.uid},pkg=${fixed.packageName}), appCtxNull=$appCtxNull")
                 object : ContextWrapper(context) {
                     override fun getAttributionSource(): AttributionSource = fixed
+                    override fun getApplicationContext(): Context = context.applicationContext ?: this
                 }
             }
         } catch (t: Throwable) {
@@ -614,7 +682,7 @@ object LogitechHidppBleClient {
             log("BluetoothManager(context) threw ${t.javaClass.simpleName}: ${t.message}")
         }
 
-        // 2) Construct BluetoothManager(effectiveCtx) directly via reflection (Android 12+)
+        // 2) Construct BluetoothManager(effectiveCtx) directly via reflection
         try {
             val ctor = BluetoothManager::class.java.getDeclaredConstructor(Context::class.java)
             ctor.isAccessible = true
@@ -630,38 +698,102 @@ object LogitechHidppBleClient {
             log("new BluetoothManager(ctx) threw ${cause.javaClass.simpleName}: ${cause.message}")
         }
 
-        // 3) Direct hidden BluetoothAdapter.createAdapter(AttributionSource) (Android 12-17)
-        if (Build.VERSION.SDK_INT >= 31) {
+        // 3) Inspect ServiceManager("bluetooth_manager") + IBluetoothManager + dynamic BluetoothAdapter creation (Android 14-17)
+        val attr: AttributionSource? = if (Build.VERSION.SDK_INT >= 31) {
+            AttributionSource.Builder(myUid).setPackageName(context.packageName).build()
+        } else null
+
+        var iBtManager: Any? = null
+        var iBtManagerClass: Class<*>? = null
+        try {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val getService = smClass.getMethod("getService", String::class.java)
+            val binder = getService.invoke(null, "bluetooth_manager") as? IBinder
+            log("ServiceManager.getService(bluetooth_manager) -> ${if (binder != null) "NON-NULL (${binder.interfaceDescriptor})" else "NULL"}")
+            if (binder != null) {
+                val stubClass = Class.forName("android.bluetooth.IBluetoothManager\$Stub")
+                val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+                iBtManager = asInterface.invoke(null, binder)
+                iBtManagerClass = Class.forName("android.bluetooth.IBluetoothManager")
+            }
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            log("IBluetoothManager lookup threw ${cause.javaClass.simpleName}: ${cause.message}")
+        }
+
+        // Helper to match arguments for any BluetoothAdapter factory method / constructor
+        fun resolveArgs(paramTypes: Array<Class<*>>): Array<Any?>? {
+            val args = arrayOfNulls<Any>(paramTypes.size)
+            for (i in paramTypes.indices) {
+                val pt = paramTypes[i]
+                args[i] = when {
+                    iBtManager != null && iBtManagerClass != null && pt.isAssignableFrom(iBtManagerClass) -> iBtManager
+                    attr != null && pt.isAssignableFrom(AttributionSource::class.java) -> attr
+                    pt.isAssignableFrom(Context::class.java) -> context
+                    else -> return null
+                }
+            }
+            return args
+        }
+
+        // 3a) Try any static factory method on BluetoothAdapter returning BluetoothAdapter (e.g., createAdapter(Context), createAdapter(IBluetoothManager, AttributionSource), etc.)
+        val staticFactories = BluetoothAdapter::class.java.declaredMethods.filter { m ->
+            java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                m.returnType == BluetoothAdapter::class.java &&
+                m.name != "getDefaultAdapter"
+        }
+        for (m in staticFactories) {
+            val args = resolveArgs(m.parameterTypes) ?: continue
             try {
-                val attr = AttributionSource.Builder(myUid)
-                    .setPackageName(context.packageName)
-                    .build()
-                val createMethod = BluetoothAdapter::class.java.getDeclaredMethod(
-                    "createAdapter",
-                    AttributionSource::class.java
-                )
-                createMethod.isAccessible = true
-                val a = createMethod.invoke(null, attr) as? BluetoothAdapter
+                m.isAccessible = true
+                val a = m.invoke(null, *args) as? BluetoothAdapter
                 if (a != null) {
-                    log("Adapter source: BluetoothAdapter.createAdapter(uid=$myUid, pkg=${context.packageName})")
+                    log("Adapter source: BluetoothAdapter.${m.name}(${m.parameterTypes.joinToString { it.simpleName }})")
                     return a
                 }
             } catch (t: Throwable) {
                 val cause = t.cause ?: t
-                log("BluetoothAdapter.createAdapter threw ${cause.javaClass.simpleName}: ${cause.message}")
+                log("BluetoothAdapter.${m.name} threw ${cause.javaClass.simpleName}: ${cause.message}")
             }
         }
 
-        // 4) Legacy fallback
-        return try {
+        // 3b) Try any declared constructor on BluetoothAdapter matching (IBluetoothManager, AttributionSource, Context)
+        for (ctor in BluetoothAdapter::class.java.declaredConstructors) {
+            val args = resolveArgs(ctor.parameterTypes) ?: continue
+            try {
+                ctor.isAccessible = true
+                val a = ctor.newInstance(*args) as? BluetoothAdapter
+                if (a != null) {
+                    log("Adapter source: new BluetoothAdapter(${ctor.parameterTypes.joinToString { it.simpleName }})")
+                    return a
+                }
+            } catch (t: Throwable) {
+                val cause = t.cause ?: t
+                log("new BluetoothAdapter(${ctor.parameterTypes.joinToString { it.simpleName }}) threw ${cause.javaClass.simpleName}: ${cause.message}")
+            }
+        }
+
+        // 4) Legacy getDefaultAdapter() fallback
+        try {
             @Suppress("DEPRECATION")
             val a = BluetoothAdapter.getDefaultAdapter()
-            if (a != null) log("Adapter source: getDefaultAdapter()")
-            a
+            if (a != null) {
+                log("Adapter source: getDefaultAdapter()")
+                return a
+            }
         } catch (t: Throwable) {
             log("getDefaultAdapter() threw ${t.javaClass.simpleName}: ${t.message}")
-            null
         }
+
+        // Dump exact Android 17 signatures if all methods failed so next fix is 1-shot
+        val ctorSigs = BluetoothAdapter::class.java.declaredConstructors.joinToString("; ") { c ->
+            "(${c.parameterTypes.joinToString(",") { it.simpleName }})"
+        }
+        val facSigs = staticFactories.joinToString("; ") { m ->
+            "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})"
+        }
+        log("DEBUG BluetoothAdapter ctors=[$ctorSigs] | staticFactories=[$facSigs]")
+        return null
     }
 
     @SuppressLint("MissingPermission")
