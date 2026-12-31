@@ -8,6 +8,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Locale
+import java.util.Properties
 import java.util.zip.ZipInputStream
 
 plugins {
@@ -124,12 +125,40 @@ android {
     namespace = "com.extdesk.remote"
     compileSdk = 35
 
+    val signingProps = Properties().apply {
+        val f = rootProject.file("signing.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
+    val ksPath = signingProps.getProperty("storeFile") ?: System.getenv("EXTDESK_KEYSTORE_PATH")
+    val ksPassword = signingProps.getProperty("storePassword") ?: System.getenv("EXTDESK_KEYSTORE_PASSWORD")
+    val ksAlias = signingProps.getProperty("keyAlias") ?: System.getenv("EXTDESK_KEY_ALIAS")
+    val ksKeyPassword = signingProps.getProperty("keyPassword") ?: System.getenv("EXTDESK_KEY_PASSWORD")
+    val hasReleaseSigning = !ksPath.isNullOrBlank() &&
+        !ksPassword.isNullOrBlank() &&
+        !ksAlias.isNullOrBlank() &&
+        !ksKeyPassword.isNullOrBlank() &&
+        file(ksPath).exists()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     defaultConfig {
         applicationId = "com.extdesk.remote"
         minSdk = 30
         targetSdk = 35
-        versionCode = 112
-        versionName = "1.1.0"
+        versionCode = 120
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -145,6 +174,12 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            isDebuggable = false
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

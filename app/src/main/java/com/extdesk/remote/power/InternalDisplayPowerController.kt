@@ -5,9 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import com.extdesk.remote.BuildConfig
 import com.extdesk.remote.diag.DiagLogger
 import com.extdesk.remote.input.LogitechHidppBleClient
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import java.io.File
 
 data class PowerControlState(
     val shizukuAvailable: Boolean = false,
@@ -363,6 +366,44 @@ object InternalDisplayPowerController {
 
         DiagLogger.i("LogiHidpp", "=== MX Master 3S HID++ BLE test finished ===")
         report.toString().trim()
+    }
+
+    /**
+     * Streams a local APK file across Binder via ParcelFileDescriptor into Shizuku UserService
+     * and runs `pm install -r -d` silently (zero OEM password prompts, auto-relaunch on success).
+     */
+    suspend fun installApkViaShizuku(apkFile: File): Result<String> = withContext(Dispatchers.IO) {
+        val srv = powerService ?: return@withContext Result.failure(
+            IllegalStateException("Shizuku 服务未连接，无法静默安装")
+        )
+        if (!apkFile.exists() || apkFile.length() <= 0L) {
+            return@withContext Result.failure(IllegalArgumentException("安装包文件不存在或为空"))
+        }
+
+        DiagLogger.i("Updater", "Starting Shizuku silent install for ${apkFile.name} (${apkFile.length()} bytes)")
+        var pfd: ParcelFileDescriptor? = null
+        try {
+            pfd = ParcelFileDescriptor.open(apkFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            val result = srv.installApkFromFd(pfd, apkFile.length()) ?: "ERR: null result"
+            DiagLogger.i("Updater", "Shizuku silent install result: $result")
+            if (result.startsWith("OK")) {
+                Result.success(result)
+            } else {
+                Result.failure(RuntimeException(result))
+            }
+        } catch (e: DeadObjectException) {
+            // Expected when upgrading our own package: Android kills the old process right as pm install succeeds!
+            DiagLogger.i("Updater", "Shizuku binder closed during self-upgrade (install succeeded, restarting)")
+            Result.success("OK: 静默更新完成，正在自动重启应用")
+        } catch (t: Throwable) {
+            DiagLogger.e("Updater", "Shizuku silent install failed", t)
+            Result.failure(t)
+        } finally {
+            try {
+                pfd?.close()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun cancelWatchdog() {

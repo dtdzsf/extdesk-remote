@@ -41,6 +41,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -88,6 +89,8 @@ import com.extdesk.remote.stream.StreamStatus
 import com.extdesk.remote.stream.SunshineHostManager
 import com.extdesk.remote.stream.TrafficStatsRepository
 import com.extdesk.remote.stream.VideoCodecPref
+import com.extdesk.remote.update.AppUpdateManager
+import com.extdesk.remote.update.UpdateStage
 import com.limelight.nvstream.http.NvApp
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -1348,6 +1351,7 @@ private fun DiagnosticsTab(
     val serviceState by SecondaryDisplayService.serviceState.collectAsState()
     val inputState by SecondaryDisplayService.inputState.collectAsState()
     val powerState by InternalDisplayPowerController.state.collectAsState()
+    val updateState by AppUpdateManager.state.collectAsState()
     val prefs by hostManager.preferences.collectAsState()
     val logs by DiagLogger.logs.collectAsState()
     val oemProfile = remember { OemCompatibilityProfile.detect() }
@@ -1402,6 +1406,108 @@ private fun DiagnosticsTab(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("诊断与多品牌机型适配", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+
+        // In-App GitHub Updater + Shizuku Password-Free Silent Installer Card
+        SectionCard(title = "应用更新 (Shizuku 免密码静默升级)") {
+            val buildLabel = if (BuildConfig.DEBUG) "Debug 调试签名" else "正式 Release 签名"
+            Text(
+                text = "当前版本: v${BuildConfig.VERSION_NAME} ($buildLabel) · 仓库: dtdzsf/extdesk-remote",
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                color = Color(0xFF94A3B8)
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("下载使用 GitHub 国内加速镜像", fontSize = 12.sp)
+                    Text("直连下载慢或超时时开启", fontSize = 11.sp, color = Color(0xFF64748B))
+                }
+                Switch(
+                    checked = updateState.useMirrorProxy,
+                    onCheckedChange = { AppUpdateManager.setUseMirrorProxy(it) }
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            if (updateState.message.isNotBlank()) {
+                Text(
+                    text = updateState.message,
+                    fontSize = 12.sp,
+                    color = when (updateState.stage) {
+                        UpdateStage.ERROR -> Color(0xFFF87171)
+                        UpdateStage.AVAILABLE, UpdateStage.SUCCESS -> Color(0xFF4ADE80)
+                        else -> Color(0xFF38BDF8)
+                    }
+                )
+                Spacer(Modifier.height(6.dp))
+            }
+            if (updateState.stage == UpdateStage.DOWNLOADING) {
+                LinearProgressIndicator(
+                    progress = { updateState.downloadProgress },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            val busy = updateState.stage == UpdateStage.CHECKING ||
+                updateState.stage == UpdateStage.DOWNLOADING ||
+                updateState.stage == UpdateStage.INSTALLING
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = { scope.launch { AppUpdateManager.checkForUpdate() } },
+                    enabled = !busy
+                ) { Text(if (updateState.stage == UpdateStage.CHECKING) "检查中..." else "检查 GitHub 新版本") }
+
+                updateState.release?.let { rel ->
+                    val isNewer = AppUpdateManager.compareVersions(rel.tagName, BuildConfig.VERSION_NAME) > 0
+                    if (isNewer || updateState.stage == UpdateStage.UP_TO_DATE) {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    AppUpdateManager.downloadAndInstall(
+                                        context = context,
+                                        release = rel,
+                                        preferShizukuSilent = true
+                                    )
+                                }
+                            },
+                            enabled = !busy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isNewer) Color(0xFF10B981) else Color(0xFF334155)
+                            )
+                        ) {
+                            Text(
+                                if (powerState.shizukuServiceBound) {
+                                    if (isNewer) "Shizuku 免密码静默更新 ${rel.tagName}" else "重装 ${rel.tagName} (静默)"
+                                } else {
+                                    "下载并安装 ${rel.tagName}"
+                                }
+                            )
+                        }
+                    }
+                }
+
+                updateState.downloadedFile?.takeIf { it.exists() }?.let { file ->
+                    OutlinedButton(
+                        onClick = { AppUpdateManager.launchSystemInstaller(context, file) },
+                        enabled = !busy
+                    ) { Text("系统安装器") }
+                }
+            }
+            updateState.release?.notes?.takeIf { it.isNotBlank() }?.let { notes ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = notes.lines().take(6).joinToString("\n"),
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1)
+                )
+            }
+        }
 
         // Permissions Card
         SectionCard(title = "权限与底层状态") {

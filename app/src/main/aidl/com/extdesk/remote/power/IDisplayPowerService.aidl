@@ -33,6 +33,12 @@ interface IDisplayPowerService {
      */
     String probeLogitechBleHidpp(String macAddress, int targetHostIndex) = 6;
 
+    /**
+     * Silently installs an APK streamed via ParcelFileDescriptor using `pm install -r -d`
+     * under the Shizuku (shell) identity, bypassing OEM password prompts and relaunching the app.
+     */
+    String installApkFromFd(in ParcelFileDescriptor apkFd, long expectedBytes) = 7;
+
     /** Destroys the UserService cleanly (Shizuku reserved transaction code). */
     void destroy() = 16777114;
 }

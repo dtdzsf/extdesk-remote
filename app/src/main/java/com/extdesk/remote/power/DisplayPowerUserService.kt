@@ -182,6 +182,56 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
         return sb.toString().trim()
     }
 
+    override fun installApkFromFd(apkFd: ParcelFileDescriptor?, expectedBytes: Long): String {
+        if (apkFd == null) return "ERR: null apkFd"
+        val tmpApk = File("/data/local/tmp/extdesk_update.apk")
+        return try {
+            var total = 0L
+            ParcelFileDescriptor.AutoCloseInputStream(apkFd).use { input ->
+                tmpApk.outputStream().use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.flush()
+                }
+            }
+            if (total <= 0L || (expectedBytes > 0L && total != expectedBytes)) {
+                tmpApk.delete()
+                return "ERR: APK copy size mismatch (written=$total, expected=$expectedBytes)"
+            }
+            tmpApk.setReadable(true, false)
+
+            // Use trap '' HUP so the relaunch subshell survives if Android restarts our app/UserService upon replacement.
+            val script =
+                "trap '' HUP; " +
+                "OUT=\$(pm install -r -d /data/local/tmp/extdesk_update.apk 2>&1); " +
+                "RC=\$?; " +
+                "rm -f /data/local/tmp/extdesk_update.apk; " +
+                "echo \"\$OUT\"; " +
+                "if [ \$RC -eq 0 ]; then (sleep 0.7; am start -n com.extdesk.remote/.ui.MainActivity >/dev/null 2>&1) & fi; " +
+                "exit \$RC"
+
+            val p = ProcessBuilder("sh", "-c", script).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText().trim()
+            val rc = p.waitFor()
+            if (rc == 0 && out.contains("Success", ignoreCase = true)) {
+                "OK: $out"
+            } else {
+                "ERR(rc=$rc): $out"
+            }
+        } catch (t: Throwable) {
+            try {
+                tmpApk.delete()
+            } catch (_: Throwable) {
+            }
+            "ERR: ${t.javaClass.simpleName}: ${t.message}"
+        }
+    }
+
     private fun probeHidrawNodes(): String {
         return try {
             val hidraws = File("/dev").listFiles { f -> f.name.startsWith("hidraw") }.orEmpty().sortedBy { it.name }
@@ -247,7 +297,7 @@ class DisplayPowerUserService : IDisplayPowerService.Stub() {
         return clazz
     }
 
-    @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
     private fun loadDisplayControlClass(): Class<*>? {
         cachedDisplayControlClass?.let { return it }
         return try {
